@@ -1,0 +1,916 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  ActiveTab,
+  ArticulationCue,
+  AvatarMode,
+  CameraPreset,
+  DialogueMessage,
+  EmotionState,
+  GnmIdentityParams,
+  LanguageMode,
+  LiveConnectionStatus,
+  OpenXRWeights,
+  RenderMode,
+  ScenarioPreset,
+  SceneBackdropId,
+  TutorChatResponse,
+  TutorProfile,
+} from './types';
+import { createNeutralWeights } from './gnm/openxrBlendshapes';
+import {
+  SCENARIO_DEFAULT_BACKDROP,
+  SCENARIO_PRESETS,
+  SCENE_BACKDROPS,
+  TUTOR_PROFILES,
+} from './gnm/presets';
+import { VoiceAudioEngine } from './audio/voiceEngine';
+import { GnmViewport } from './components/GnmViewport';
+import { RealisticPortraitStage } from './components/RealisticPortraitStage';
+import { StudioDock } from './components/StudioDock';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>('dialogue');
+  const [dockExpanded, setDockExpanded] = useState(true);
+  const [tutor, setTutor] = useState<TutorProfile>(TUTOR_PROFILES[0]);
+  const [scenario, setScenario] = useState<ScenarioPreset>(SCENARIO_PRESETS[0]);
+  const [languageMode, setLanguageMode] = useState<LanguageMode>('bilingual');
+
+  const [identity, setIdentity] = useState<GnmIdentityParams>(TUTOR_PROFILES[0].identity);
+  const [emotion, setEmotion] = useState<EmotionState>('warm_smile');
+  const [renderMode, setRenderMode] = useState<RenderMode>('pbr');
+  const [avatarMode, setAvatarMode] = useState<AvatarMode>('portrait');
+  const [backdropId, setBackdropId] = useState<SceneBackdropId>('study');
+  const [cameraPreset, setCameraPreset] = useState<CameraPreset>('portrait');
+  const [manualWeights, setManualWeights] = useState<Partial<OpenXRWeights>>({});
+  const [manualOverrideActive, setManualOverrideActive] = useState(false);
+  const [headNodTrigger, setHeadNodTrigger] = useState(0);
+  const [liveSampleWeights, setLiveSampleWeights] = useState<OpenXRWeights>(
+    createNeutralWeights
+  );
+
+  // Live voice & chat state
+  const [liveStatus, setLiveStatus] = useState<LiveConnectionStatus>('idle');
+  const [micLevel, setMicLevel] = useState(0);
+  const [isChatLoading, setIsChatLoading] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [inputText, setInputText] = useState('');
+  const [suggestedReplies, setSuggestedReplies] = useState<string[]>([]);
+  const [messages, setMessages] = useState<DialogueMessage[]>([
+    {
+      id: 'welcome',
+      role: 'tutor',
+      text: TUTOR_PROFILES[0].greeting.bilingual,
+      translation: "Hi! I'm Clara Lin. Would you like to practice English, Mandarin, or both today?",
+      phoneticTip: '轻声微笑开口练习自然对话，点击右下角“查看口腔/舌位解剖”可观察发音舌位。',
+      emotion: 'warm_smile',
+      timestamp: Date.now(),
+    },
+  ]);
+
+  const [customGlbUrl, setCustomGlbUrl] = useState<string | null>(null);
+  const [customGlbInfo, setCustomGlbInfo] = useState<{
+    meshCount: number;
+    morphCount: number;
+    name: string;
+  } | null>(null);
+  const [customTutors, setCustomTutors] = useState<TutorProfile[]>([]);
+  const [isPhotoFitting, setIsPhotoFitting] = useState(false);
+  const [isDraggingImage, setIsDraggingImage] = useState(false);
+
+  const audioEngineRef = useRef<VoiceAudioEngine | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const liveTutorDraftRef = useRef('');
+  const liveUserDraftRef = useRef('');
+  const customGlbNameRef = useRef('');
+
+  // Initialize shared Web Audio engine once
+  useEffect(() => {
+    const engine = new VoiceAudioEngine();
+    audioEngineRef.current = engine;
+
+    // Sample speaking flag & mic level gently at ~15 Hz for crisp UI feedback
+    const timer = window.setInterval(() => {
+      setIsSpeaking(engine.isSpeaking());
+      setMicLevel(engine.getMicLevel());
+    }, 65);
+
+    return () => {
+      window.clearInterval(timer);
+      if (wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {
+          // ignore
+        }
+        wsRef.current = null;
+      }
+      engine.dispose();
+      audioEngineRef.current = null;
+    };
+  }, []);
+
+  // Keyboard shortcut 'H' to toggle HUD dock for clean viewport viewing
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.isContentEditable;
+      if (!isInput && (e.key === 'h' || e.key === 'H')) {
+        setDockExpanded((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const stopLiveSession = useCallback(() => {
+    audioEngineRef.current?.stopMicCapture();
+    audioEngineRef.current?.stopPlayback();
+    if (wsRef.current) {
+      try {
+        if (wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'stop' }));
+        }
+        wsRef.current.close();
+      } catch {
+        // ignore
+      }
+      wsRef.current = null;
+    }
+    liveTutorDraftRef.current = '';
+    liveUserDraftRef.current = '';
+    setLiveStatus('idle');
+    setEmotion('warm_smile');
+  }, []);
+
+  const startLiveSession = useCallback(async () => {
+    setErrorBanner(null);
+    setLiveStatus('connecting');
+    setManualOverrideActive(false);
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${protocol}//${window.location.host}/live`);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      ws.send(
+        JSON.stringify({
+          type: 'start',
+          voiceName: tutor.voiceName,
+          persona: tutor.systemPersona,
+          scenarioContext: scenario.systemContext,
+          languageMode,
+        })
+      );
+    };
+
+    ws.onmessage = async (event) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'ready') {
+        try {
+          await audioEngineRef.current?.startMicCapture((base64Pcm16k) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'audio', data: base64Pcm16k }));
+            }
+          });
+          setLiveStatus('connected');
+          setEmotion('listening');
+        } catch {
+          setErrorBanner('无法访问麦克风，请允许浏览器麦克风权限后重试，或直接使用文字输入对话。');
+          stopLiveSession();
+          setLiveStatus('error');
+        }
+        return;
+      }
+
+      if (msg.type === 'audio' && typeof msg.data === 'string') {
+        audioEngineRef.current?.queuePcm24k(msg.data);
+        return;
+      }
+
+      if (msg.type === 'input_transcript' && typeof msg.text === 'string') {
+        liveUserDraftRef.current += msg.text;
+        const draft = liveUserDraftRef.current.trim();
+        if (draft) {
+          setMessages((prev) => {
+            const idx = prev.findIndex((m) => m.id === 'live-user-draft');
+            const entry: DialogueMessage = {
+              id: 'live-user-draft',
+              role: 'user',
+              text: draft,
+              timestamp: Date.now(),
+            };
+            if (idx >= 0) {
+              const copy = [...prev];
+              copy[idx] = entry;
+              return copy;
+            }
+            return [...prev, entry];
+          });
+        }
+        return;
+      }
+
+      if (msg.type === 'output_transcript' && typeof msg.text === 'string') {
+        liveTutorDraftRef.current += msg.text;
+        const draft = liveTutorDraftRef.current.trim();
+        if (draft) {
+          setMessages((prev) => {
+            const idx = prev.findIndex((m) => m.id === 'live-tutor-draft');
+            const entry: DialogueMessage = {
+              id: 'live-tutor-draft',
+              role: 'tutor',
+              text: draft,
+              emotion,
+              timestamp: Date.now(),
+            };
+            if (idx >= 0) {
+              const copy = [...prev];
+              copy[idx] = entry;
+              return copy;
+            }
+            return [...prev, entry];
+          });
+        }
+        return;
+      }
+
+      if (msg.type === 'expression' && typeof msg.emotion === 'string') {
+        setEmotion(msg.emotion as EmotionState);
+        if (msg.nod) {
+          setHeadNodTrigger((n) => n + 1);
+        }
+        return;
+      }
+
+      if (msg.type === 'interrupted') {
+        audioEngineRef.current?.stopPlayback();
+        setEmotion('listening');
+        return;
+      }
+
+      if (msg.type === 'turn_complete') {
+        const finalUser = liveUserDraftRef.current.trim();
+        const finalTutor = liveTutorDraftRef.current.trim();
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id === 'live-user-draft' && finalUser) {
+              return { ...m, id: `user-${Date.now()}` };
+            }
+            if (m.id === 'live-tutor-draft' && finalTutor) {
+              return { ...m, id: `tutor-${Date.now() + 1}` };
+            }
+            return m;
+          })
+        );
+        liveUserDraftRef.current = '';
+        liveTutorDraftRef.current = '';
+        return;
+      }
+
+      if (msg.type === 'error' && typeof msg.message === 'string') {
+        setErrorBanner(msg.message);
+        stopLiveSession();
+        setLiveStatus('error');
+        return;
+      }
+
+      if (msg.type === 'closed') {
+        if (wsRef.current === ws) {
+          audioEngineRef.current?.stopMicCapture();
+          setLiveStatus('idle');
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      setErrorBanner('实时语音通道连接失败，请确认网络或使用文字对话模式。');
+      stopLiveSession();
+      setLiveStatus('error');
+    };
+
+    ws.onclose = () => {
+      if (wsRef.current === ws) {
+        audioEngineRef.current?.stopMicCapture();
+        setLiveStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
+      }
+    };
+  }, [tutor, scenario, languageMode, emotion, stopLiveSession]);
+
+  const handleToggleLive = () => {
+    if (liveStatus === 'connected' || liveStatus === 'connecting') {
+      stopLiveSession();
+    } else {
+      void startLiveSession();
+    }
+  };
+
+  const playTutorAudio = useCallback(
+    async (text: string) => {
+      try {
+        setErrorBanner(null);
+        setManualOverrideActive(false);
+        const resp = await fetch('/api/tutor/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text,
+            voice: tutor.voiceName,
+            language: languageMode === 'zh' ? 'cmn-CN' : tutor.ttsLanguage,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          setErrorBanner(data.error || '语音合成失败。');
+          return;
+        }
+        if (data.audioBase64) {
+          await audioEngineRef.current?.playWavBase64(data.audioBase64);
+        }
+      } catch {
+        setErrorBanner('无法播放导师语音，请检查网络连接。');
+      }
+    },
+    [tutor.voiceName, tutor.ttsLanguage, languageMode]
+  );
+
+  const handleSendMessage = useCallback(
+    async (text: string) => {
+      const cleaned = text.trim();
+      if (!cleaned) return;
+      setInputText('');
+      setErrorBanner(null);
+      setManualOverrideActive(false);
+
+      const userMsg: DialogueMessage = {
+        id: `user-${Date.now()}`,
+        role: 'user',
+        text: cleaned,
+        timestamp: Date.now(),
+      };
+      setMessages((prev) => [...prev, userMsg]);
+
+      // If live Gemini 4 Live session is active, inject turn directly so voice replies naturally!
+      if (
+        liveStatus === 'connected' &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN
+      ) {
+        wsRef.current.send(JSON.stringify({ type: 'text', text: cleaned }));
+        setEmotion('thoughtful');
+        return;
+      }
+
+      setIsChatLoading(true);
+      setEmotion('thoughtful');
+      try {
+        const resp = await fetch('/api/tutor/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: cleaned,
+            history: messages.slice(-6).map((m) => ({ role: m.role, text: m.text })),
+            persona: tutor.systemPersona,
+            scenarioContext: scenario.systemContext,
+            languageMode,
+          }),
+        });
+        const data = (await resp.json()) as TutorChatResponse & { error?: string };
+        if (!resp.ok) {
+          setErrorBanner(data.error || '对话服务返回异常。');
+          setEmotion('neutral');
+          return;
+        }
+
+        const nextEmotion = (data.emotion || 'warm_smile') as EmotionState;
+        setEmotion(nextEmotion);
+        setHeadNodTrigger((n) => n + 1);
+        setSuggestedReplies(data.suggestedReplies || []);
+
+        const tutorMsg: DialogueMessage = {
+          id: `tutor-${Date.now() + 1}`,
+          role: 'tutor',
+          text: data.reply,
+          translation: data.translation,
+          phoneticTip: data.phoneticTip,
+          feedback: data.feedback,
+          emotion: nextEmotion,
+          vocabHighlights: data.vocabHighlights,
+          timestamp: Date.now(),
+        };
+        setMessages((prev) => [...prev, tutorMsg]);
+
+        // Automatically speak reply through Gemini TTS + real-time 3D lip sync!
+        if (data.reply) {
+          void playTutorAudio(data.reply);
+        }
+      } catch {
+        setErrorBanner('请求失败，请确认服务连接正常。');
+        setEmotion('neutral');
+      } finally {
+        setIsChatLoading(false);
+      }
+    },
+    [liveStatus, messages, tutor, scenario, languageMode, playTutorAudio]
+  );
+
+  const handleSelectTutor = (next: TutorProfile) => {
+    setTutor(next);
+    setIdentity(next.identity);
+    setLanguageMode(next.defaultLanguageMode);
+    setEmotion('warm_smile');
+    setHeadNodTrigger((n) => n + 1);
+    setMessages([
+      {
+        id: `welcome-${next.id}-${Date.now()}`,
+        role: 'tutor',
+        text: next.greeting[next.defaultLanguageMode] || next.greeting.bilingual,
+        emotion: 'warm_smile',
+        timestamp: Date.now(),
+      },
+    ]);
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'update_context',
+          persona: next.systemPersona,
+          scenarioContext: scenario.systemContext,
+          languageMode: next.defaultLanguageMode,
+        })
+      );
+    }
+  };
+
+  const handleSelectScenario = (next: ScenarioPreset) => {
+    setScenario(next);
+    setLanguageMode(next.languageMode);
+    setSuggestedReplies(next.starterPrompts);
+    setEmotion('encouraging');
+    setHeadNodTrigger((n) => n + 1);
+    const matchedBackdrop = SCENARIO_DEFAULT_BACKDROP[next.id];
+    if (matchedBackdrop) {
+      setBackdropId(matchedBackdrop);
+    }
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'update_context',
+          persona: tutor.systemPersona,
+          scenarioContext: next.systemContext,
+          languageMode: next.languageMode,
+        })
+      );
+    }
+    setActiveTab('dialogue');
+  };
+
+  const handleSelectLanguageMode = (mode: LanguageMode) => {
+    setLanguageMode(mode);
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'update_context',
+          persona: tutor.systemPersona,
+          scenarioContext: scenario.systemContext,
+          languageMode: mode,
+        })
+      );
+    }
+  };
+
+  const handleChangeManualWeight = (key: keyof OpenXRWeights, value: number) => {
+    setManualOverrideActive(true);
+    setManualWeights((prev) => ({
+      ...prev,
+      [key]: value,
+    }));
+  };
+
+  const handleApplyArticulationCue = (cue: ArticulationCue) => {
+    setAvatarMode('gnm3d');
+    setManualOverrideActive(true);
+    setManualWeights({ ...cue.weights });
+    setEmotion('articulating');
+    setCameraPreset('mouth');
+    setRenderMode('anatomy');
+  };
+
+  const handleResetManualWeights = () => {
+    setManualOverrideActive(false);
+    setManualWeights({});
+    setEmotion('warm_smile');
+  };
+
+  const handleRandomizeIdentity = () => {
+    const r = () => Number(((Math.random() - 0.5) * 1.4).toFixed(2));
+    setIdentity({
+      faceWidth: r() * 0.7,
+      jawWidth: r() * 0.8,
+      cheekboneProminence: r() * 0.75,
+      noseBridgeHeight: r() * 0.7,
+      noseWidth: r() * 0.6,
+      lipFullness: r() * 0.7,
+      browArch: r() * 0.7,
+      eyeSpacing: r() * 0.45,
+      chinLength: r() * 0.6,
+      headScale: Number(((Math.random() - 0.5) * 0.35).toFixed(2)),
+    });
+  };
+
+  const handleUploadGlb = (file: File) => {
+    if (customGlbUrl) {
+      URL.revokeObjectURL(customGlbUrl);
+    }
+    customGlbNameRef.current = file.name;
+    const url = URL.createObjectURL(file);
+    setCustomGlbUrl(url);
+    setErrorBanner(null);
+  };
+
+  const handleClearGlb = () => {
+    if (customGlbUrl) {
+      URL.revokeObjectURL(customGlbUrl);
+    }
+    setCustomGlbUrl(null);
+    setCustomGlbInfo(null);
+  };
+
+  const compressImageToJpeg = async (file: File): Promise<{ base64: string; previewUrl: string }> => {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('无法读取该图片文件'));
+        el.src = objectUrl;
+      });
+      const maxDim = 768;
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height, 1));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('浏览器不支持图像处理');
+      ctx.drawImage(img, 0, 0, w, h);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+      return {
+        base64: dataUrl.split(',')[1] || '',
+        previewUrl: dataUrl,
+      };
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  };
+
+  const handleUploadPhoto = useCallback(
+    async (file: File) => {
+      if (!file.type.startsWith('image/')) {
+        setErrorBanner('请上传 JPG、PNG 或 WebP 格式的人像图片。');
+        return;
+      }
+      setErrorBanner(null);
+      setIsPhotoFitting(true);
+      setEmotion('thoughtful');
+
+      try {
+        const { base64, previewUrl } = await compressImageToJpeg(file);
+        const resp = await fetch('/api/tutor/from-image', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ imageBase64: base64, mimeType: 'image/jpeg' }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          setErrorBanner(data.error || '未能从图片中提取有效面部特征。');
+          setEmotion('neutral');
+          return;
+        }
+
+        // If a custom GLB was active, revert to the procedural GNM rig so the fitted photo identity is shown
+        if (customGlbUrl) {
+          URL.revokeObjectURL(customGlbUrl);
+          setCustomGlbUrl(null);
+          setCustomGlbInfo(null);
+        }
+
+        const fittedTutor: TutorProfile = {
+          id: `custom-photo-${Date.now()}`,
+          name: data.displayName || '定制形象',
+          role: '照片拟合 3D 导师',
+          languageLabel: languageMode === 'en' ? '英语口语' : languageMode === 'zh' ? '普通话' : '英汉双语',
+          defaultLanguageMode: languageMode,
+          voiceName: data.voiceName || 'Zephyr',
+          ttsLanguage: languageMode === 'zh' ? 'cmn-CN' : 'en-US',
+          accentColor: '#60a5fa',
+          skinToneHex: data.skinToneHex,
+          skinSubsurfaceHex: data.skinSubsurfaceHex,
+          hairColorHex: data.hairColorHex,
+          irisColorHex: data.irisColorHex,
+          outfitColorHex: data.outfitColorHex,
+          hairStyle: data.hairStyle,
+          identity: data.identity,
+          previewImageUrl: previewUrl,
+          portraitUrl: previewUrl,
+          landmarks: data.landmarks,
+          isCustomPhoto: true,
+          greeting: {
+            bilingual: `你好！我是根据你的照片生成的真实人像数字人「${data.displayName || '定制形象'}」。${data.summary || ''} 现在就可以和我练习英语或汉语对话！`,
+            en: `Hi! I'm ${data.displayName || 'your custom tutor'}, ready to practice conversation with you.`,
+            zh: `你好！我是「${data.displayName || '定制形象'}」。${data.summary || ''} 现在想聊点什么？`,
+          },
+          systemPersona: `You are ${data.displayName || 'a custom language tutor'}, a warm, articulate bilingual English and Mandarin tutor embodied as a real-time digital human customized from the user's photo. Keep spoken replies concise (1-3 sentences) and natural.`,
+        };
+
+        setCustomTutors((prev) => [fittedTutor, ...prev].slice(0, 4));
+        setTutor(fittedTutor);
+        setIdentity(fittedTutor.identity);
+        setManualOverrideActive(false);
+        setAvatarMode('portrait');
+        setRenderMode('pbr');
+        setCameraPreset('portrait');
+        setEmotion('delighted');
+        setHeadNodTrigger((n) => n + 1);
+        setActiveTab('dialogue');
+
+        setMessages([
+          {
+            id: `welcome-${fittedTutor.id}`,
+            role: 'tutor',
+            text: fittedTutor.greeting[languageMode] || fittedTutor.greeting.bilingual,
+            phoneticTip: data.summary || '已同步更新面部比例、肤色、发色、瞳色与推荐音色；你可在“身份参数”中继续微调。',
+            emotion: 'delighted',
+            timestamp: Date.now(),
+          },
+        ]);
+
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'update_context',
+              persona: fittedTutor.systemPersona,
+              scenarioContext: scenario.systemContext,
+              languageMode,
+            })
+          );
+        }
+      } catch {
+        setErrorBanner('上传或解析图片时出错，请换一张清晰的人像照片重试。');
+        setEmotion('neutral');
+      } finally {
+        setIsPhotoFitting(false);
+      }
+    },
+    [customGlbUrl, languageMode, scenario.systemContext]
+  );
+
+  const handleRemoveCustomTutor = (id: string) => {
+    setCustomTutors((prev) => prev.filter((item) => item.id !== id));
+    if (tutor.id === id) {
+      handleSelectTutor(TUTOR_PROFILES[0]);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    if (e.dataTransfer.types.includes('Files')) {
+      e.preventDefault();
+      setIsDraggingImage(true);
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (e.currentTarget === e.target) {
+      setIsDraggingImage(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDraggingImage(false);
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    if (file.name.toLowerCase().endsWith('.glb') || file.name.toLowerCase().endsWith('.gltf')) {
+      handleUploadGlb(file);
+    } else if (file.type.startsWith('image/')) {
+      void handleUploadPhoto(file);
+    } else {
+      setErrorBanner('仅支持拖入人像图片（JPG/PNG/WebP）或 GNM 导出的 .glb 模型。');
+    }
+  };
+
+  const latestTutorMsg = [...messages].reverse().find((m) => m.role === 'tutor');
+  const activeBackdrop =
+    SCENE_BACKDROPS.find((b) => b.id === backdropId) ?? SCENE_BACKDROPS[1];
+
+  return (
+    <div
+      className="relative h-screen w-screen overflow-hidden bg-[#0b0e14] text-[#edf0f5]"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {isDraggingImage && (
+        <div
+          className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center border-2 border-dashed border-[#60a5fa]/70"
+          style={{ backgroundColor: 'rgba(11, 14, 20, 0.72)' }}
+        >
+          <p className="text-base font-medium text-white">松开以上传人像照片或 .glb 模型更换数字人</p>
+        </div>
+      )}
+      {/* Full-viewport Digital Human Stage: Photorealistic Portrait (default) or GNM 3D Anatomy */}
+      <div className="absolute inset-0 z-0">
+        {avatarMode === 'portrait' ? (
+          <RealisticPortraitStage
+            tutor={tutor}
+            emotion={emotion}
+            headNodTrigger={headNodTrigger}
+            audioEngineRef={audioEngineRef}
+            onLiveWeightsSample={setLiveSampleWeights}
+          />
+        ) : (
+          <GnmViewport
+            tutor={tutor}
+            identity={identity}
+            emotion={emotion}
+            renderMode={renderMode}
+            backdrop={activeBackdrop}
+            cameraPreset={cameraPreset}
+            manualWeights={manualWeights}
+            manualOverrideActive={manualOverrideActive}
+            manualGaze={{ yaw: 0, pitch: 0 }}
+            headNodTrigger={headNodTrigger}
+            audioEngineRef={audioEngineRef}
+            customGlbUrl={customGlbUrl}
+            onLiveWeightsSample={setLiveSampleWeights}
+            onCustomGlbLoaded={(info) =>
+              setCustomGlbInfo({ ...info, name: customGlbNameRef.current })
+            }
+            onCustomGlbError={(msg) => setErrorBanner(msg)}
+          />
+        )}
+      </div>
+
+      {/* Top Bar Contract: 3 clean zones separated by gap-8 */}
+      <header className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-center justify-between gap-8 px-6 py-4">
+        {/* Zone 1: Single wordmark */}
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('dialogue');
+            setDockExpanded(true);
+            setCameraPreset('portrait');
+          }}
+          className="pointer-events-auto text-lg font-semibold tracking-tight text-white whitespace-nowrap shrink-0"
+        >
+          GNM Studio
+        </button>
+
+        {/* Zone 2: 4 single-line text nav tabs */}
+        <nav className="pointer-events-auto flex items-center gap-6 text-sm font-medium">
+          {([
+            { id: 'dialogue', label: '实时对话' },
+            { id: 'courses', label: '课程场景' },
+            { id: 'gnm', label: '表情参数' },
+            { id: 'architecture', label: '模型说明' },
+          ] as const).map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(tab.id);
+                  setDockExpanded(true);
+                }}
+                className={`relative py-1 transition-colors whitespace-nowrap shrink-0 ${
+                  active ? 'text-white' : 'text-[#94a3b8] hover:text-[#e2e8f0]'
+                }`}
+              >
+                {tab.label}
+                {active && (
+                  <span className="absolute inset-x-0 -bottom-0.5 h-[1.5px] bg-[#60a5fa]" />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Zone 3: 1 primary action */}
+        <button
+          type="button"
+          onClick={handleToggleLive}
+          className={`pointer-events-auto rounded-lg px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            liveStatus === 'connected'
+              ? 'bg-[#dc2626] text-white hover:bg-[#b91c1c]'
+              : 'bg-white text-[#0b0e14] hover:bg-[#e2e8f0]'
+          }`}
+        >
+          {liveStatus === 'connected'
+            ? '结束对话'
+            : liveStatus === 'connecting'
+              ? '连接中...'
+              : '开始对话'}
+        </button>
+      </header>
+
+      {/* Error banner (only visible on real failure) */}
+      {errorBanner && (
+        <div
+          className="fixed left-1/2 top-16 z-40 flex max-w-[92vw] -translate-x-1/2 items-center gap-3 rounded-xl border border-[#ef4444]/40 px-4 py-2 text-xs text-[#fecaca]"
+          style={{ backgroundColor: 'rgba(32, 14, 18, 0.94)' }}
+        >
+          <span>{errorBanner}</span>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="text-white/70 hover:text-white"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      {/* Subtle Live Bilingual Caption Overlay (never blocks face center) */}
+      {latestTutorMsg && activeTab === 'dialogue' && (
+        <div
+          className={`pointer-events-none fixed inset-x-0 z-10 flex justify-center px-4 transition-transform duration-200 ${
+            dockExpanded ? 'bottom-[198px]' : 'bottom-16'
+          }`}
+        >
+          <div
+            className="pointer-events-auto max-w-2xl rounded-xl border border-white/10 px-4 py-2.5 text-center shadow-xl"
+            style={{ backgroundColor: 'rgba(11, 14, 20, 0.8)' }}
+          >
+            <p className="text-[15px] leading-snug text-[#f1f5f9]">{latestTutorMsg.text}</p>
+            {latestTutorMsg.translation && (
+              <p className="mt-1 text-xs text-[#94a3b8]">{latestTutorMsg.translation}</p>
+            )}
+            {latestTutorMsg.phoneticTip && (
+              <p className="mt-1 text-[11px] text-[#93c5fd]">{latestTutorMsg.phoneticTip}</p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Unified Collapsible Bottom Dock */}
+      <StudioDock
+        activeTab={activeTab}
+        dockExpanded={dockExpanded}
+        onToggleDock={() => setDockExpanded((prev) => !prev)}
+        tutor={tutor}
+        onSelectTutor={handleSelectTutor}
+        scenario={scenario}
+        onSelectScenario={handleSelectScenario}
+        languageMode={languageMode}
+        onSelectLanguageMode={handleSelectLanguageMode}
+        liveStatus={liveStatus}
+        onToggleLive={handleToggleLive}
+        micLevel={micLevel}
+        isChatLoading={isChatLoading}
+        isSpeaking={isSpeaking}
+        inputText={inputText}
+        onInputTextChange={setInputText}
+        onSendMessage={(text) => void handleSendMessage(text)}
+        suggestedReplies={suggestedReplies}
+        messages={messages}
+        onPlayTutorAudio={(text) => void playTutorAudio(text)}
+        renderMode={renderMode}
+        onChangeRenderMode={setRenderMode}
+        cameraPreset={cameraPreset}
+        onChangeCameraPreset={setCameraPreset}
+        identity={identity}
+        onChangeIdentity={setIdentity}
+        onRandomizeIdentity={handleRandomizeIdentity}
+        manualWeights={manualWeights}
+        manualOverrideActive={manualOverrideActive}
+        onChangeManualWeight={handleChangeManualWeight}
+        onApplyArticulationCue={handleApplyArticulationCue}
+        onResetManualWeights={handleResetManualWeights}
+        emotion={emotion}
+        onChangeEmotion={setEmotion}
+        liveSampleWeights={liveSampleWeights}
+        customGlbInfo={customGlbInfo}
+        onUploadGlb={handleUploadGlb}
+        onClearGlb={handleClearGlb}
+        customTutors={customTutors}
+        isPhotoFitting={isPhotoFitting}
+        onUploadPhoto={(file) => void handleUploadPhoto(file)}
+        onRemoveCustomTutor={handleRemoveCustomTutor}
+        backdropId={backdropId}
+        onChangeBackdrop={setBackdropId}
+        avatarMode={avatarMode}
+        onChangeAvatarMode={setAvatarMode}
+      />
+    </div>
+  );
+}

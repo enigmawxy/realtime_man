@@ -1,0 +1,6 @@
+{
+  "name": "GNM Studio — 实时数字人语言交互平台",
+  "description": "基于 Google GNM 参数化头部模型架构与 Gemini Live API 的实时语音对话数字人平台，支持英汉双语学习、逼真表情渲染与 OpenXR 肌肉通道控制。",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
