@@ -24,6 +24,7 @@ import {
   TUTOR_PROFILES,
 } from './gnm/presets';
 import { VoiceAudioEngine } from './audio/voiceEngine';
+import { detectPortraitLandmarks } from './face/landmarks';
 import { GnmViewport } from './components/GnmViewport';
 import { RealisticPortraitStage } from './components/RealisticPortraitStage';
 import { StudioDock } from './components/StudioDock';
@@ -66,6 +67,8 @@ export default function App() {
   const [micLevel, setMicLevel] = useState(0);
   const [isChatLoading, setIsChatLoading] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [fallbackSpeaking, setFallbackSpeaking] = useState(false);
+  const fallbackTimerRef = useRef<number | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [inputText, setInputText] = useState('');
   const [suggestedReplies, setSuggestedReplies] = useState<string[]>([]);
@@ -113,6 +116,10 @@ export default function App() {
 
     return () => {
       window.clearInterval(timer);
+      if (fallbackTimerRef.current) {
+        window.clearTimeout(fallbackTimerRef.current);
+        fallbackTimerRef.current = null;
+      }
       if (wsRef.current) {
         try {
           wsRef.current.close();
@@ -151,6 +158,11 @@ export default function App() {
       }
       try {
         window.speechSynthesis.cancel();
+        if (fallbackTimerRef.current) {
+          window.clearTimeout(fallbackTimerRef.current);
+          fallbackTimerRef.current = null;
+        }
+        setFallbackSpeaking(true);
         const utter = new SpeechSynthesisUtterance(text.slice(0, 500));
         const lang = languageMode === 'zh' ? 'zh-CN' : 'en-US';
         utter.lang = lang;
@@ -160,8 +172,16 @@ export default function App() {
           .getVoices()
           .find((v) => v.lang.replace('_', '-').toLowerCase().startsWith(lang.slice(0, 2)));
         if (match) utter.voice = match;
+        const stopFallback = () => {
+          setFallbackSpeaking(false);
+          fallbackTimerRef.current = null;
+        };
+        utter.onend = stopFallback;
+        utter.onerror = stopFallback;
+        fallbackTimerRef.current = window.setTimeout(stopFallback, Math.min(12000, Math.max(1800, text.length * 130)));
         window.speechSynthesis.speak(utter);
       } catch {
+        setFallbackSpeaking(false);
         setErrorBanner('语音合成失败，无法使用本地语音朗读。');
       }
     },
@@ -684,7 +704,9 @@ export default function App() {
     setCustomGlbInfo(null);
   };
 
-  const compressImageToJpeg = async (file: File): Promise<{ base64: string; previewUrl: string }> => {
+  const compressImageToJpeg = async (
+    file: File
+  ): Promise<{ base64: string; previewUrl: string; image: HTMLCanvasElement }> => {
     const objectUrl = URL.createObjectURL(file);
     try {
       const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -693,20 +715,35 @@ export default function App() {
         el.onerror = () => reject(new Error('无法读取该图片文件'));
         el.src = objectUrl;
       });
-      const maxDim = 768;
-      const scale = Math.min(1, maxDim / Math.max(img.width, img.height, 1));
-      const w = Math.max(1, Math.round(img.width * scale));
-      const h = Math.max(1, Math.round(img.height * scale));
+
+      // 与内置导师肖像保持完全一致的像素尺寸（896x1200），并按比例居中裁剪，避免拉伸变形。
+      const targetW = 896;
+      const targetH = 1200;
+      const sourceAspect = img.naturalWidth / Math.max(1, img.naturalHeight);
+      const targetAspect = targetW / targetH;
+      let sx = 0;
+      let sy = 0;
+      let sw = img.naturalWidth;
+      let sh = img.naturalHeight;
+      if (sourceAspect > targetAspect) {
+        sw = img.naturalHeight * targetAspect;
+        sx = (img.naturalWidth - sw) / 2;
+      } else {
+        sh = img.naturalWidth / targetAspect;
+        sy = (img.naturalHeight - sh) / 2;
+      }
+
       const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
+      canvas.width = targetW;
+      canvas.height = targetH;
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('浏览器不支持图像处理');
-      ctx.drawImage(img, 0, 0, w, h);
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetW, targetH);
       const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
       return {
         base64: dataUrl.split(',')[1] || '',
         previewUrl: dataUrl,
+        image: canvas,
       };
     } finally {
       URL.revokeObjectURL(objectUrl);
@@ -724,7 +761,22 @@ export default function App() {
       setEmotion('thoughtful');
 
       try {
-        const { base64, previewUrl } = await compressImageToJpeg(file);
+        const { base64, previewUrl, image } = await compressImageToJpeg(file);
+
+        // 用真实人脸关键点替代服务端基于图片哈希的随机推测，确保口型/眨眼落在正确位置。
+        let detectedLandmarks;
+        try {
+          detectedLandmarks = await detectPortraitLandmarks(image);
+        } catch (detectErr) {
+          setErrorBanner(
+            detectErr instanceof Error
+              ? detectErr.message
+              : '人脸定位失败，请上传正面、无遮挡的清晰照片。'
+          );
+          setEmotion('neutral');
+          return;
+        }
+
         const resp = await fetch('/api/tutor/from-image', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -762,7 +814,7 @@ export default function App() {
           identity: data.identity,
           previewImageUrl: previewUrl,
           portraitUrl: previewUrl,
-          landmarks: data.landmarks,
+          landmarks: detectedLandmarks,
           isCustomPhoto: true,
           greeting: {
             bilingual: `你好！我是根据你的照片生成的真实人像数字人「${data.displayName || '定制形象'}」。${data.summary || ''} 现在就可以和我练习英语或汉语对话！`,
@@ -849,6 +901,8 @@ export default function App() {
   };
 
   const latestTutorMsg = [...messages].reverse().find((m) => m.role === 'tutor');
+  // 近距离上传人像的嘴部位置偏低，字幕放底部会挡住口型，改到顶部。
+  const captionAtTop = Boolean(tutor.isCustomPhoto && (tutor.landmarks?.mouthCenter.y ?? 0) > 0.6);
   const activeBackdrop =
     SCENE_BACKDROPS.find((b) => b.id === backdropId) ?? SCENE_BACKDROPS[1];
 
@@ -875,6 +929,7 @@ export default function App() {
             emotion={emotion}
             headNodTrigger={headNodTrigger}
             audioEngineRef={audioEngineRef}
+            fallbackSpeaking={fallbackSpeaking}
             onLiveWeightsSample={setLiveSampleWeights}
           />
         ) : (
@@ -983,8 +1038,8 @@ export default function App() {
       {/* Subtle Live Bilingual Caption Overlay (never blocks face center) */}
       {latestTutorMsg && activeTab === 'dialogue' && (
         <div
-          className={`pointer-events-none fixed inset-x-0 z-10 flex justify-center px-4 transition-transform duration-200 ${
-            dockExpanded ? 'bottom-[198px]' : 'bottom-16'
+          className={`pointer-events-none fixed left-0 right-0 z-10 flex justify-center px-4 transition-transform duration-200 md:right-[432px] ${
+            captionAtTop ? 'top-20' : 'bottom-6'
           }`}
         >
           <div

@@ -17,6 +17,7 @@ interface RealisticPortraitStageProps {
   emotion: EmotionState;
   headNodTrigger: number;
   audioEngineRef: React.MutableRefObject<VoiceAudioEngine | null>;
+  fallbackSpeaking?: boolean;
   onLiveWeightsSample?: (weights: OpenXRWeights) => void;
 }
 
@@ -384,6 +385,7 @@ export const RealisticPortraitStage: React.FC<RealisticPortraitStageProps> = ({
   emotion,
   headNodTrigger,
   audioEngineRef,
+  fallbackSpeaking = false,
   onLiveWeightsSample,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -407,6 +409,8 @@ export const RealisticPortraitStage: React.FC<RealisticPortraitStageProps> = ({
   landmarksRef.current = tutor.landmarks ?? DEFAULT_LANDMARKS;
   onSampleRef.current = onLiveWeightsSample;
   activeUrlRef.current = activeUrl;
+  const fallbackSpeakingRef = useRef(fallbackSpeaking);
+  fallbackSpeakingRef.current = fallbackSpeaking;
 
   const uploadPortraitTexture = (img: HTMLImageElement, srcUrl: string) => {
     if (!img.naturalWidth || !img.naturalHeight) return;
@@ -527,15 +531,22 @@ export const RealisticPortraitStage: React.FC<RealisticPortraitStageProps> = ({
         speaking: false,
       };
       const speakingActive = audio.speaking && audio.rms > 0.022;
+      const browserFallback = !speakingActive && fallbackSpeakingRef.current;
       const targetJaw = speakingActive
-        ? Math.min(0.95, audio.rms * 0.9 + audio.lowBand * 0.5)
-        : 0;
+        ? Math.min(1, audio.rms * 1.1 + audio.lowBand * 0.6)
+        : browserFallback
+          ? 0.42 + Math.sin(elapsed * 11.5) * 0.24 + Math.sin(elapsed * 6.3) * 0.12
+          : 0;
       const targetSpread = speakingActive
         ? Math.max(0, Math.min(1, (audio.midBand - audio.lowBand * 0.4) * 1.45))
-        : 0;
+        : browserFallback
+          ? 0.16 + Math.sin(elapsed * 7.4) * 0.12
+          : 0;
       const targetRound = speakingActive
         ? Math.max(0, Math.min(1, (audio.lowBand - audio.midBand * 0.55) * 1.35))
-        : 0;
+        : browserFallback
+          ? 0.12 + Math.sin(elapsed * 5.1 + 1) * 0.1
+          : 0;
 
       jawOpen = damp(jawOpen, targetJaw, 24, dt);
       spread = damp(spread, targetSpread, 18, dt);

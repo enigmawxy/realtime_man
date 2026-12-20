@@ -196,7 +196,7 @@ export const StudioDock: React.FC<StudioDockProps> = ({
   const activePrompts = suggestedReplies.length > 0 ? suggestedReplies : scenario.starterPrompts;
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex flex-col items-center px-4 pb-4">
+    <div className="pointer-events-none fixed bottom-0 right-0 top-20 z-20 flex w-[420px] max-w-[92vw] flex-col items-stretch justify-end px-3 pb-4">
       <input
         ref={photoInputRef}
         type="file"
@@ -211,7 +211,7 @@ export const StudioDock: React.FC<StudioDockProps> = ({
       {/* Optional compact history popover strictly above dock when toggled */}
       {showHistory && dockExpanded && activeTab === 'dialogue' && (
         <div
-          className="pointer-events-auto mb-2 w-full max-w-[920px] rounded-xl border border-white/10 p-4 shadow-2xl"
+          className="pointer-events-auto mb-2 w-full rounded-xl border border-white/10 p-4 shadow-2xl"
           style={{ backgroundColor: 'rgba(13, 17, 24, 0.94)' }}
         >
           <div className="mb-3 flex items-center justify-between border-b border-white/10 pb-2">
@@ -295,7 +295,7 @@ export const StudioDock: React.FC<StudioDockProps> = ({
       <button
         type="button"
         onClick={onToggleDock}
-        className="pointer-events-auto mb-1.5 inline-flex items-center gap-1.5 rounded-full border border-white/10 px-3.5 py-1 text-xs text-[#cbd5e1] transition-colors hover:border-white/25 hover:text-white whitespace-nowrap shrink-0"
+        className="pointer-events-auto mb-1.5 inline-flex items-center gap-1.5 self-end rounded-full border border-white/10 px-3.5 py-1 text-xs text-[#cbd5e1] transition-colors hover:border-white/25 hover:text-white whitespace-nowrap shrink-0"
         style={{ backgroundColor: 'rgba(13, 17, 24, 0.86)' }}
         title="快捷键 H"
       >
@@ -315,7 +315,7 @@ export const StudioDock: React.FC<StudioDockProps> = ({
       {/* Main unified collapsible bottom dock */}
       {dockExpanded && (
         <div
-          className="pointer-events-auto w-full max-w-[920px] rounded-2xl border border-white/10 p-4 shadow-2xl"
+          className="pointer-events-auto w-full rounded-2xl border border-white/10 p-4 shadow-2xl"
           style={{ backgroundColor: 'rgba(15, 19, 27, 0.92)' }}
         >
           {/* TAB 1: Real-Time Dialogue & Voice Input */}
@@ -529,7 +529,7 @@ export const StudioDock: React.FC<StudioDockProps> = ({
               </div>
 
               {/* Tutor Profiles (preset + uploaded photo avatars) */}
-              <div className="studio-scroll grid max-h-36 grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-3">
+              <div className="studio-scroll grid max-h-64 grid-cols-1 gap-2.5 overflow-y-auto pr-1">
                 {[...customTutors, ...TUTOR_PROFILES].map((item) => {
                   const selected = item.id === tutor.id;
                   return (
