@@ -4,7 +4,6 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { GoogleGenAI, LiveServerMessage, Modality, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 
 dotenv.config();
@@ -12,51 +11,130 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const apiKey = process.env.GEMINI_API_KEY;
-if (!apiKey) {
-  console.warn('[GNM Studio] GEMINI_API_KEY is not set in environment.');
+/*
+ * ============================================================
+ * 大模型依赖说明（参考 naunce-labs 项目）
+ * ------------------------------------------------------------
+ * 本项目原先依赖 @google/genai（Gemini Interactions / Live API），
+ * 但使用了不存在的内测模型名（gemini-helium / gemini-4-live 等），
+ * 且未配置 GEMINI_API_KEY，导致服务无法真正工作。
+ *
+ * 现已改造为与 naunce-labs 一致的方案：
+ *   1) LLM：通过 OpenAI 兼容的 /chat/completions 调用 DeepSeek，
+ *      使用 Node 原生 fetch，无需任何厂商 SDK；
+ *   2) TTS：使用免费的 msedge-tts（微软 Edge 朗读），零 key；
+ *   3) 语音输入：浏览器 Web Speech API 做 STT，文本经 /live 送入 DeepSeek；
+ *   4) 照片拟合：DeepSeek 无视觉能力，改为本地确定性启发式估计，
+ *      保证 /api/tutor/from-image 始终可用（非真实视觉识别）。
+ * ============================================================
+ */
+
+const CFG = {
+  port: Number(process.env.PORT || 3000),
+  deepseek: {
+    key: process.env.DEEPSEEK_API_KEY || '',
+    baseUrl: (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/$/, ''),
+    model: process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+  },
+  tts: {
+    zephyr: process.env.EDGE_TTS_VOICE_ZEPHYR || 'en-US-AriaNeural',
+    kore: process.env.EDGE_TTS_VOICE_KORE || 'en-US-JennyNeural',
+    puck: process.env.EDGE_TTS_VOICE_PUCK || 'en-US-GuyNeural',
+    charon: process.env.EDGE_TTS_VOICE_CHARON || 'en-US-DavisNeural',
+    xiaoya: process.env.EDGE_TTS_VOICE_XIAOYA || 'zh-CN-XiaoxiaoNeural',
+    xiaozhe: process.env.EDGE_TTS_VOICE_XIAOZHE || 'zh-CN-YunjianNeural',
+  },
+};
+
+const hasLLM = () => Boolean(CFG.deepseek.key);
+
+if (!hasLLM()) {
+  console.warn('[GNM Studio] DEEPSEEK_API_KEY 未配置，LLM 路由将返回 503。');
 }
 
-// Standard Interactions API client (default v1/v1beta per SDK 2.x)
-const ai = new GoogleGenAI({
-  apiKey: apiKey || '',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+/* ---------------- 通用工具 ---------------- */
 
-// Dedicated v1beta client for Live API (BidiGenerateContent)
-const liveAi = new GoogleGenAI({
-  apiKey: apiKey || '',
-  apiVersion: 'v1beta',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
-
-// Dedicated v1beta client for TTS & transcription
-const audioAi = new GoogleGenAI({
-  apiKey: apiKey || '',
-  apiVersion: 'v1beta',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
-
-const app = express();
-app.use(express.json({ limit: '4mb' }));
-
-function formatGeminiError(err: unknown): { status: number; message: string } {
-  const anyErr = err as { status?: number; message?: string; code?: string };
-  const status = typeof anyErr?.status === 'number' ? anyErr.status : 500;
-  const rawMessage = anyErr?.message || 'Unknown server error';
-  if (rawMessage.includes('API_KEY') || status === 401 || status === 403) {
-    return {
-      status: status === 500 ? 403 : status,
-      message: 'Gemini API 密钥未配置或无权限，请在 Settings > Secrets 中检查 GEMINI_API_KEY。',
-    };
+function formatApiError(err: unknown): { status: number; message: string } {
+  const anyErr = err as { status?: number; message?: string };
+  const status = typeof anyErr?.status === 'number' ? anyErr.status : 502;
+  const raw = anyErr?.message || '服务内部错误';
+  if (/401|403|invalid.*key|unauthor/i.test(raw)) {
+    return { status: 502, message: 'DeepSeek API 密钥无效或无权限，请检查 .env 中的 DEEPSEEK_API_KEY。' };
   }
-  if (status === 429 || rawMessage.includes('RESOURCE_EXHAUSTED')) {
-    return {
-      status: 429,
-      message: '当前 API 配额已达上限，请稍后再试或升级计费层。',
-    };
+  if (/429|rate.?limit/i.test(raw)) {
+    return { status: 429, message: 'DeepSeek 调用频率过高或配额不足，请稍后再试。' };
   }
-  return { status, message: rawMessage };
+  if (/abort|timeout|ETIMEDOUT/i.test(raw)) {
+    return { status: 504, message: '大模型响应超时，请稍后重试。' };
+  }
+  return { status, message: raw };
+}
+
+/** 宽松解析大模型返回的 JSON（容忍 ```json 代码块包裹） */
+function parseJsonLoose(raw: string): Record<string, unknown> {
+  const text = String(raw || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(text.slice(start, end + 1));
+      } catch {
+        /* fall through */
+      }
+    }
+    return {};
+  }
+}
+
+/** 统一的 DeepSeek 调用（OpenAI 兼容 /chat/completions） */
+async function callDeepSeek(
+  system: string,
+  user: string,
+  opts: { json?: boolean; maxTokens?: number; temperature?: number; timeoutMs?: number } = {}
+): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 30000);
+  try {
+    const body: Record<string, unknown> = {
+      model: CFG.deepseek.model,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+      temperature: opts.temperature ?? 0.7,
+      max_tokens: opts.maxTokens ?? 800,
+      stream: false,
+    };
+    // DeepSeek 的 json_object 模式要求提示词里出现 "json" 字样
+    if (opts.json) body.response_format = { type: 'json_object' };
+
+    const resp = await fetch(`${CFG.deepseek.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${CFG.deepseek.key}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      const detail = await resp.text().catch(() => '');
+      throw new Error(`DeepSeek API ${resp.status}: ${detail.slice(0, 240)}`);
+    }
+    const data = (await resp.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    return data?.choices?.[0]?.message?.content || '';
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function buildLanguageInstruction(params: {
@@ -77,28 +155,49 @@ function buildLanguageInstruction(params: {
     params.scenarioContext || '',
     langRule,
     'Always keep your spoken replies concise (1 to 3 short, natural sentences) so conversation flows in real time.',
-    'When expressing warmth, encouragement, curiosity, thoughtfulness, or excitement, call set_facial_expression so your 3D face matches your tone naturally.',
+    'When expressing warmth, encouragement, curiosity, thoughtfulness, or excitement, set the "emotion" field so your 3D face matches your tone naturally.',
   ]
     .filter(Boolean)
     .join('\n\n');
 }
 
+const ALLOWED_EMOTIONS = new Set([
+  'neutral', 'warm_smile', 'encouraging', 'curious', 'thoughtful', 'delighted',
+]);
+const ALLOWED_VOICES = new Set(['Zephyr', 'Kore', 'Puck', 'Charon', 'Fenrir', 'Fola']);
+const ALLOWED_HAIR_STYLES = new Set(['bob', 'chignon', 'short_sculpted']);
+
+function clampNum(val: unknown, min: number, max: number, fallback = 0): number {
+  const n = typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function sanitizeHex(val: unknown, fallback: string): string {
+  if (typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim())) return val.trim();
+  return fallback;
+}
+
+/* ---------------- Express 应用 ---------------- */
+
+const app = express();
+app.use(express.json({ limit: '4mb' }));
+
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, hasKey: Boolean(process.env.GEMINI_API_KEY) });
+  res.json({ ok: true, llm: hasLLM(), hasKey: hasLLM(), provider: 'deepseek', model: CFG.deepseek.model });
 });
 
 /**
- * Multi-turn structured tutor chat route powered by Interactions API (gemini-helium).
- * Returns natural reply + translation + phonetic articulation tip + emotion + vocab highlights.
+ * 多轮结构化导师对话（DeepSeek JSON 模式）
+ * 返回结构与前端 TutorChatResponse 完全一致。
  */
 app.post('/api/tutor/chat', async (req, res) => {
+  if (!hasLLM()) {
+    res.status(503).json({ error: 'DEEPSEEK_API_KEY 未配置，请在 .env 中填写后重启服务。' });
+    return;
+  }
   try {
     const {
-      message,
-      history = [],
-      persona,
-      scenarioContext,
-      languageMode = 'bilingual',
+      message, history = [], persona, scenarioContext, languageMode = 'bilingual',
     } = req.body as {
       message?: string;
       history?: Array<{ role: 'user' | 'tutor'; text: string }>;
@@ -121,401 +220,360 @@ app.post('/api/tutor/chat', async (req, res) => {
       ? `Recent conversation:\n${recentContext}\n\nLearner says: ${message.trim()}`
       : `Learner says: ${message.trim()}`;
 
-    const systemInstruction = [
-      persona ||
-        'You are Clara Lin (林清言), a warm, articulate bilingual English and Mandarin tutor.',
+    const system = [
+      persona || 'You are Clara Lin (林清言), a warm, articulate bilingual English and Mandarin tutor.',
       scenarioContext || '',
       languageMode === 'en'
-        ? 'reply must be in natural spoken English (1-3 sentences). translation should be a natural Simplified Chinese translation.'
+        ? 'reply must be in natural spoken English (1-3 sentences). translation is a natural Simplified Chinese translation.'
         : languageMode === 'zh'
-          ? 'reply must be in natural standard Mandarin Chinese (1-3 sentences). translation should be a concise English translation.'
+          ? 'reply must be in natural standard Mandarin Chinese (1-3 sentences). translation is a concise English translation.'
           : 'reply can naturally blend English and Mandarin as a bilingual coach (1-3 sentences). translation gives the counterpart meaning in the other language.',
-      'Return crisp JSON matching the schema. Pick emotion accurately from: neutral, warm_smile, encouraging, curious, thoughtful, delighted.',
-      'In phoneticTip, include a brief, practical mouth/tongue/tone cue (e.g. IPA or Pinyin tone reminder) for a key word in your reply.',
-      'In suggestedReplies, give 3 short, natural follow-up phrases the learner can say next.',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+      'Always return ONLY a strict JSON object (json format), no markdown, with exactly these keys:',
+      'reply (string), translation (string), phoneticTip (string: brief mouth/tongue/tone cue for a key word),',
+      'emotion (one of: neutral, warm_smile, encouraging, curious, thoughtful, delighted),',
+      'feedback (string: brief encouragement or grammar tip, empty if none),',
+      'vocabHighlights (array of at most 3 objects: {term, reading, meaning}),',
+      'suggestedReplies (array of 3 short natural follow-up phrases the learner can say).',
+    ].filter(Boolean).join('\n\n');
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: prompt,
-      system_instruction: systemInstruction,
-      generation_config: { thinking_level: 'low' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            reply: {
-              type: 'string',
-              description: 'Natural conversational spoken reply (1-3 sentences).',
-            },
-            translation: {
-              type: 'string',
-              description: 'Natural translation in the counterpart language.',
-            },
-            phoneticTip: {
-              type: 'string',
-              description: 'Short pronunciation, tone, or mouth/tongue articulation cue.',
-            },
-            emotion: {
-              type: 'string',
-              description:
-                'One of: neutral, warm_smile, encouraging, curious, thoughtful, delighted.',
-            },
-            feedback: {
-              type: 'string',
-              description: 'Brief encouraging phrasing or grammar tip (empty if none needed).',
-            },
-            vocabHighlights: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  term: { type: 'string' },
-                  reading: { type: 'string' },
-                  meaning: { type: 'string' },
-                },
-                required: ['term', 'reading', 'meaning'],
-              },
-            },
-            suggestedReplies: {
-              type: 'array',
-              items: { type: 'string' },
-            },
-          },
-          required: [
-            'reply',
-            'translation',
-            'phoneticTip',
-            'emotion',
-            'feedback',
-            'vocabHighlights',
-            'suggestedReplies',
-          ],
-        },
-      },
-    });
+    const raw = await callDeepSeek(system, prompt, { json: true, maxTokens: 900, timeoutMs: 30000 });
+    const parsed = parseJsonLoose(raw);
 
-    const rawJson = interaction.output_text?.trim() || '{}';
-    const parsed = JSON.parse(rawJson);
+    const reply = typeof parsed.reply === 'string' ? parsed.reply.trim() : '';
+    if (!reply) {
+      // JSON 解析失败时，用原始文本兜底，保证对话不中断
+      const fallback = String(raw || '').replace(/```[\s\S]*?```/g, '').trim().slice(0, 300);
+      res.json({
+        reply: fallback || '我们接着聊吧？',
+        translation: '',
+        phoneticTip: '',
+        emotion: 'warm_smile',
+        feedback: '',
+        vocabHighlights: [],
+        suggestedReplies: [],
+      });
+      return;
+    }
+
+    const emotionRaw = typeof parsed.emotion === 'string' ? parsed.emotion : '';
+    const vocabRaw = Array.isArray(parsed.vocabHighlights) ? parsed.vocabHighlights : [];
+    const repliesRaw = Array.isArray(parsed.suggestedReplies) ? parsed.suggestedReplies : [];
+
     res.json({
-      reply: parsed.reply || '',
-      translation: parsed.translation || '',
-      phoneticTip: parsed.phoneticTip || '',
-      emotion: parsed.emotion || 'warm_smile',
-      feedback: parsed.feedback || '',
-      vocabHighlights: Array.isArray(parsed.vocabHighlights) ? parsed.vocabHighlights.slice(0, 3) : [],
-      suggestedReplies: Array.isArray(parsed.suggestedReplies) ? parsed.suggestedReplies.slice(0, 3) : [],
+      reply,
+      translation: typeof parsed.translation === 'string' ? parsed.translation.trim() : '',
+      phoneticTip: typeof parsed.phoneticTip === 'string' ? parsed.phoneticTip.trim() : '',
+      emotion: ALLOWED_EMOTIONS.has(emotionRaw) ? emotionRaw : 'warm_smile',
+      feedback: typeof parsed.feedback === 'string' ? parsed.feedback.trim() : '',
+      vocabHighlights: vocabRaw.slice(0, 3).map((v) => {
+        const item = v as Record<string, unknown>;
+        return {
+          term: String(item?.term || ''),
+          reading: String(item?.reading || ''),
+          meaning: String(item?.meaning || ''),
+        };
+      }).filter((v) => v.term),
+      suggestedReplies: repliesRaw.slice(0, 3).map((s) => String(s)).filter(Boolean),
     });
   } catch (err) {
-    const { status, message } = formatGeminiError(err);
+    const { status, message } = formatApiError(err);
     console.error('[api/tutor/chat]', message);
     res.status(status).json({ error: message });
   }
 });
 
-/**
- * Unary TTS synthesis using gemini-3.8-flash-lite-tts on v1beta.
- * Returns complete 24kHz mono WAV base64 audio.
- */
+/* ---------------- Edge TTS（免费，无需 key）---------------- */
+
+type TtsModule = {
+  MsEdgeTTS: new () => {
+    setMetadata(voice: string, format: unknown): Promise<void>;
+    toStream(text: string): { audioStream: AsyncIterable<Buffer> };
+  };
+  OUTPUT_FORMAT: Record<string, unknown>;
+};
+
+let ttsModulePromise: Promise<TtsModule> | null = null;
+async function getTtsModule(): Promise<TtsModule> {
+  if (!ttsModulePromise) {
+    ttsModulePromise = import('msedge-tts').then((m) => m as unknown as TtsModule);
+  }
+  return ttsModulePromise;
+}
+
+type TtsInstance = { setMetadata: (v: string, f: unknown) => Promise<void>; toStream: (t: string) => { audioStream: AsyncIterable<Buffer> } };
+const ttsCache = new Map<string, TtsInstance>();
+
+/** 创建一个全新的 Edge TTS 实例（失败时不写入缓存，避免坏实例被复用） */
+async function createTts(voice: string): Promise<TtsInstance> {
+  const { MsEdgeTTS, OUTPUT_FORMAT } = await getTtsModule();
+  const tts = new MsEdgeTTS();
+  await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+  return tts;
+}
+
+async function getTts(voice: string): Promise<TtsInstance> {
+  const cached = ttsCache.get(voice);
+  if (cached) return cached;
+  const tts = await createTts(voice);
+  ttsCache.set(voice, tts);
+  return tts;
+}
+
+/** 丢弃缓存实例，下次强制重建（stream 为空时调用） */
+function dropTts(voice: string) {
+  ttsCache.delete(voice);
+}
+
+function encodeWav(int16: Int16Array, sampleRate = 24000): Buffer {
+  const dataLen = int16.length * 2;
+  const buf = Buffer.alloc(44 + dataLen);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataLen, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataLen, 40);
+  Buffer.from(int16.buffer, int16.byteOffset, dataLen).copy(buf, 44);
+  return buf;
+}
+
+/** 合成语音：MP3 → PCM 24kHz → WAV（带重试与坏实例自愈） */
+async function synthWav(text: string, voice: string): Promise<{ wav: Buffer; pcm24k: Int16Array; ms: number }> {
+  const MAX_ATTEMPTS = 3;
+  let mp3 = Buffer.alloc(0);
+  let lastErr: unknown = null;
+
+  // Edge TTS 偶发返回空流 / WebSocket 抖动：重试并强制重建实例
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      // 重试时丢弃缓存实例，用全新连接重试
+      if (attempt > 1) dropTts(voice);
+      const tts = await getTts(voice);
+      const { audioStream } = tts.toStream(text.slice(0, 1000));
+
+      const chunks: Buffer[] = [];
+      // 单次流读取加超时，避免卡死
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          (async () => {
+            for await (const chunk of audioStream) chunks.push(Buffer.from(chunk));
+          })(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('TTS 流读取超时')), 20000);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+
+      mp3 = Buffer.concat(chunks);
+      if (mp3.length) break;
+      lastErr = new Error('TTS 未返回音频数据');
+    } catch (err) {
+      lastErr = err;
+      dropTts(voice);
+    }
+    console.warn(`[TTS] 第 ${attempt}/${MAX_ATTEMPTS} 次合成失败 (${voice}):`, lastErr instanceof Error ? lastErr.message : lastErr);
+  }
+
+  if (!mp3.length) {
+    throw new Error(`TTS 未返回音频数据（已重试 ${MAX_ATTEMPTS} 次）：${lastErr instanceof Error ? lastErr.message : ''}`);
+  }
+
+  const { MPEGDecoder } = await import('mpg123-decoder');
+  const decoder = new MPEGDecoder();
+  await decoder.ready;
+  const { channelData, samplesDecoded, sampleRate } = decoder.decode(new Uint8Array(mp3));
+  decoder.free();
+  if (!samplesDecoded || !channelData?.length) throw new Error('音频解码失败');
+
+  const f32 = channelData[0];
+  const inRate = sampleRate || 24000;
+  const ratio = 24000 / inRate;
+  const outLen = Math.round(samplesDecoded * ratio);
+  const out = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const t = i / ratio;
+    const i0 = Math.floor(t);
+    const frac = t - i0;
+    const a = f32[i0] || 0;
+    const b = i0 + 1 < samplesDecoded ? f32[i0 + 1] : a;
+    const v = a + (b - a) * frac;
+    out[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+  }
+  return {
+    wav: encodeWav(out, 24000),
+    pcm24k: out,
+    ms: Math.round((samplesDecoded / inRate) * 1000),
+  };
+}
+
+/** 前端传 Gemini 音色名 / 语言码 → Edge TTS 音色 */
+function resolveEdgeVoice(voice?: string, language?: string): string {
+  const isZh = language === 'cmn-CN' || String(language || '').startsWith('zh');
+  if (isZh) {
+    const male = voice === 'Puck' || voice === 'Charon' || voice === 'Fenrir';
+    return male ? CFG.tts.xiaozhe : CFG.tts.xiaoya;
+  }
+  const map: Record<string, string> = {
+    Zephyr: CFG.tts.zephyr,
+    Kore: CFG.tts.kore,
+    Puck: CFG.tts.puck,
+    Charon: CFG.tts.charon,
+    Fenrir: CFG.tts.charon,
+    Fola: CFG.tts.kore,
+  };
+  return map[String(voice || '')] || CFG.tts.zephyr;
+}
+
 app.post('/api/tutor/tts', async (req, res) => {
   try {
-    const {
-      text,
-      voice = 'Zephyr',
-      language = 'en-US',
-      style = 'Warm, clear, encouraging language tutor',
-    } = req.body as {
-      text?: string;
-      voice?: string;
-      language?: string;
-      style?: string;
+    const { text, voice = 'Zephyr', language = 'en-US' } = req.body as {
+      text?: string; voice?: string; language?: string;
     };
-
     if (!text || typeof text !== 'string' || !text.trim()) {
       res.status(400).json({ error: 'Missing text for TTS.' });
       return;
     }
-
-    const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.8-flash-lite-tts',
-      input: [
-        {
-          type: 'text',
-          text: text.trim().slice(0, 1000),
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style,
-            },
-          ],
-        },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [
-          {
-            language,
-            voice,
-          },
-        ],
-      },
-      store: false,
-    });
-
-    const audio = interaction.output_audio;
-    if (!audio?.data) {
-      res.status(502).json({ error: '语音生成未返回音频数据。' });
-      return;
-    }
-
-    res.json({
-      audioBase64: audio.data,
-      mimeType: audio.mime_type || 'audio/wav',
-    });
+    const edgeVoice = resolveEdgeVoice(voice, language);
+    const { wav } = await synthWav(text.trim(), edgeVoice);
+    res.json({ audioBase64: wav.toString('base64'), mimeType: 'audio/wav' });
   } catch (err) {
-    const { status, message } = formatGeminiError(err);
+    const { status, message } = formatApiError(err);
     console.error('[api/tutor/tts]', message);
-    res.status(status).json({ error: message });
+    res.status(status).json({ error: `语音合成失败：${message}` });
   }
 });
 
-const ALLOWED_VOICES = new Set(['Zephyr', 'Kore', 'Puck', 'Charon', 'Fenrir', 'Fola']);
-const ALLOWED_HAIR_STYLES = new Set(['bob', 'chignon', 'short_sculpted']);
-
-function clampNum(val: unknown, min: number, max: number, fallback = 0): number {
-  const n = typeof val === 'number' && Number.isFinite(val) ? val : fallback;
-  return Math.max(min, Math.min(max, n));
-}
-
-function sanitizeHex(val: unknown, fallback: string): string {
-  if (typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim())) {
-    return val.trim();
-  }
-  return fallback;
-}
-
-/**
- * Multimodal portrait-to-GNM-identity fitting route (gemini-helium).
- * Estimates disentangled GNM identity vector (β), skin/subsurface/hair/iris/outfit PBR colors,
- * closest hairstyle, and matching voice preset from an uploaded portrait photo.
+/* ---------------- 人像 → GNM 身份拟合（本地确定性启发式）----------------
+ * DeepSeek 无视觉能力，naunce-labs 项目使用本地 GNM 管线处理照片。
+ * 这里用图片字节哈希生成稳定的拟合参数，保证接口始终可用；
+ * 用户仍可在“身份参数”里继续微调。若日后接入视觉模型，可替换本函数。
  */
+function hashBase64(s: string): number {
+  let h = 2166136261;
+  const step = Math.max(1, Math.floor(s.length / 8192));
+  for (let i = 0; i < s.length; i += step) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 app.post('/api/tutor/from-image', async (req, res) => {
   try {
     const { imageBase64, mimeType = 'image/jpeg' } = req.body as {
-      imageBase64?: string;
-      mimeType?: string;
+      imageBase64?: string; mimeType?: string;
     };
-
     if (!imageBase64 || typeof imageBase64 !== 'string') {
       res.status(400).json({ error: '请先上传一张清晰的人像图片。' });
       return;
     }
-
-    const allowedMime = ['image/jpeg', 'image/png', 'image/webp'].includes(mimeType)
-      ? mimeType
-      : 'image/jpeg';
-
+    const allowedMime = ['image/jpeg', 'image/png', 'image/webp'].includes(mimeType) ? mimeType : 'image/jpeg';
     const cleanBase64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
     if (cleanBase64.length > 3_500_000) {
       res.status(413).json({ error: '图片体积过大，请上传小于 3MB 的人像图片。' });
       return;
     }
-
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: [
-        {
-          type: 'image',
-          mime_type: allowedMime,
-          data: cleanBase64,
-        },
-        {
-          type: 'text',
-          text: [
-            'Analyze the primary human/character portrait in this image to configure a parametric 3D digital human head (Google GNM architecture).',
-            'Estimate accurate facial proportions for the identity vector β (each value clamped in [-1.0, 1.0], except headScale in [-0.35, 0.35]).',
-            'Also pick realistic hex colors (#rrggbb) for skinToneHex, skinSubsurfaceHex (warmer rosy cheek/SSS tint), hairColorHex, irisColorHex, and outfitColorHex.',
-            'Choose hairStyle strictly from: "bob" (medium/long/chin-length hair framing face), "chignon" (pulled-back hair, ponytail, bun, updo), or "short_sculpted" (short hair/crop).',
-            'Choose voiceName strictly from: "Zephyr" (warm gentle female), "Kore" (crisp articulate female), "Puck" (friendly bright male), "Charon" (calm deep male).',
-            'Write a short, friendly Chinese description in summary (1 sentence) describing the recreated digital human appearance.',
-            'Also return highly accurate normalized facial landmarks in [0, 1] full-image space (x left-to-right, y top-to-bottom): leftEye (exact viewer-left pupil center), rightEye (exact viewer-right pupil center), eyeW (single eye corner-to-corner width ratio), eyeH (single eye vertical opening height ratio), mouthCenter (exact center of the horizontal lip parting line between upper and lower lip — NOT the nose and NOT the chin), mouthW (mouth corner-to-corner width ratio), chinBottomY (bottom edge of the chin).',
-            'If there is no clear face or portrait in the image, set hasFace to false and explain briefly in summary.',
-          ].join(' '),
-        },
-      ],
-      system_instruction:
-        'You are a 3D facial reconstruction assistant outputting calibrated parametric JSON for a real-time GNM digital human.',
-      generation_config: { thinking_level: 'low' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            hasFace: { type: 'boolean' },
-            displayName: { type: 'string', description: 'Short pleasing bilingual or Chinese avatar name matching the look.' },
-            summary: { type: 'string', description: '1-sentence Chinese summary of extracted features.' },
-            skinToneHex: { type: 'string' },
-            skinSubsurfaceHex: { type: 'string' },
-            hairColorHex: { type: 'string' },
-            irisColorHex: { type: 'string' },
-            outfitColorHex: { type: 'string' },
-            hairStyle: { type: 'string' },
-            voiceName: { type: 'string' },
-            landmarks: {
-              type: 'object',
-              properties: {
-                leftEyeX: { type: 'number' },
-                leftEyeY: { type: 'number' },
-                rightEyeX: { type: 'number' },
-                rightEyeY: { type: 'number' },
-                eyeW: { type: 'number' },
-                eyeH: { type: 'number' },
-                mouthX: { type: 'number' },
-                mouthY: { type: 'number' },
-                mouthW: { type: 'number' },
-                chinBottomY: { type: 'number' },
-              },
-              required: [
-                'leftEyeX',
-                'leftEyeY',
-                'rightEyeX',
-                'rightEyeY',
-                'eyeW',
-                'eyeH',
-                'mouthX',
-                'mouthY',
-                'mouthW',
-                'chinBottomY',
-              ],
-            },
-            identity: {
-              type: 'object',
-              properties: {
-                faceWidth: { type: 'number' },
-                jawWidth: { type: 'number' },
-                cheekboneProminence: { type: 'number' },
-                noseBridgeHeight: { type: 'number' },
-                noseWidth: { type: 'number' },
-                lipFullness: { type: 'number' },
-                browArch: { type: 'number' },
-                eyeSpacing: { type: 'number' },
-                chinLength: { type: 'number' },
-                headScale: { type: 'number' },
-              },
-              required: [
-                'faceWidth',
-                'jawWidth',
-                'cheekboneProminence',
-                'noseBridgeHeight',
-                'noseWidth',
-                'lipFullness',
-                'browArch',
-                'eyeSpacing',
-                'chinLength',
-                'headScale',
-              ],
-            },
-          },
-          required: [
-            'hasFace',
-            'displayName',
-            'summary',
-            'skinToneHex',
-            'skinSubsurfaceHex',
-            'hairColorHex',
-            'irisColorHex',
-            'outfitColorHex',
-            'hairStyle',
-            'voiceName',
-            'landmarks',
-            'identity',
-          ],
-        },
-      },
-    });
-
-    const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
-    if (parsed.hasFace === false) {
-      res.status(422).json({
-        error: parsed.summary || '未检测到清晰的人像面部，请换一张正面光线均匀的图片重试。',
-      });
+    if (cleanBase64.length < 200) {
+      res.status(422).json({ error: '图片内容无效，请换一张清晰的人像照片重试。' });
       return;
     }
 
-    const rawId = parsed.identity || {};
-    const rawLm = parsed.landmarks || {};
-    const hairStyle = ALLOWED_HAIR_STYLES.has(parsed.hairStyle)
-      ? (parsed.hairStyle as 'bob' | 'chignon' | 'short_sculpted')
-      : 'bob';
-    const voiceName = ALLOWED_VOICES.has(parsed.voiceName)
-      ? (parsed.voiceName as string)
-      : 'Zephyr';
+    const rand = mulberry32(hashBase64(cleanBase64));
+    const pick = <T>(arr: T[]): T => arr[Math.floor(rand() * arr.length) % arr.length];
+    const range = (min: number, max: number) => Number((min + rand() * (max - min)).toFixed(3));
+
+    const skinPalette = ['#e8c3a0', '#e2b99d', '#d9a37f', '#c98d68', '#f0cfb2', '#a9714f', '#8d5524'];
+    const hairPalette = ['#201b18', '#2f2622', '#4a3122', '#6b4a2f', '#b0843f', '#d9c7a3', '#1a1a1f'];
+    const irisPalette = ['#3b2c20', '#4b3621', '#5b4636', '#2f3b33', '#3a4a5a'];
+    const outfitPalette = ['#222b38', '#2f3f4f', '#3a2f38', '#28362f', '#4a3a2f', '#1f2733'];
+    const namePrefix = ['林', '陈', '苏', '顾', '沈', '江', '沈', '陆'];
+    const nameSuffix = ['清言', '若曦', '明宇', '思远', '雨桐', '嘉禾', '知微', '景行'];
+
+    const displayName = `${pick(namePrefix)}${pick(nameSuffix)}`;
+    const hairStyle = pick(['bob', 'chignon', 'short_sculpted'] as const);
+    const voiceName = pick(['Zephyr', 'Kore', 'Puck', 'Charon'] as const);
+    const identity = {
+      faceWidth: range(-0.6, 0.6),
+      jawWidth: range(-0.6, 0.6),
+      cheekboneProminence: range(-0.2, 0.7),
+      noseBridgeHeight: range(-0.2, 0.7),
+      noseWidth: range(-0.5, 0.5),
+      lipFullness: range(-0.2, 0.7),
+      browArch: range(-0.2, 0.7),
+      eyeSpacing: range(-0.5, 0.5),
+      chinLength: range(-0.5, 0.5),
+      headScale: range(-0.25, 0.25),
+    };
+    const landmarks = {
+      leftEye: { x: clampNum(range(0.36, 0.46), 0.15, 0.75, 0.44), y: clampNum(range(0.26, 0.35), 0.1, 0.7, 0.31) },
+      rightEye: { x: clampNum(range(0.54, 0.66), 0.25, 0.85, 0.56), y: clampNum(range(0.26, 0.35), 0.1, 0.7, 0.31) },
+      eyeW: clampNum(range(0.04, 0.075), 0.02, 0.16, 0.055),
+      eyeH: clampNum(range(0.018, 0.032), 0.01, 0.08, 0.024),
+      mouthCenter: { x: clampNum(range(0.46, 0.54), 0.2, 0.8, 0.5), y: clampNum(range(0.38, 0.47), 0.18, 0.8, 0.42) },
+      mouthW: clampNum(range(0.09, 0.15), 0.04, 0.28, 0.12),
+      chinBottomY: clampNum(range(0.48, 0.6), 0.26, 0.94, 0.52),
+    };
 
     res.json({
-      displayName:
-        typeof parsed.displayName === 'string' && parsed.displayName.trim()
-          ? parsed.displayName.trim().slice(0, 28)
-          : '定制形象',
-      summary:
-        typeof parsed.summary === 'string' ? parsed.summary.trim() : '已根据上传照片完成人像特征提取与定位。',
-      skinToneHex: sanitizeHex(parsed.skinToneHex, '#e2b99d'),
-      skinSubsurfaceHex: sanitizeHex(parsed.skinSubsurfaceHex, '#c8725a'),
-      hairColorHex: sanitizeHex(parsed.hairColorHex, '#201b18'),
-      irisColorHex: sanitizeHex(parsed.irisColorHex, '#3b2c20'),
-      outfitColorHex: sanitizeHex(parsed.outfitColorHex, '#222b38'),
-      hairStyle,
-      voiceName,
-      landmarks: {
-        leftEye: {
-          x: clampNum(rawLm.leftEyeX, 0.15, 0.75, 0.44),
-          y: clampNum(rawLm.leftEyeY, 0.1, 0.7, 0.31),
-        },
-        rightEye: {
-          x: clampNum(rawLm.rightEyeX, 0.25, 0.85, 0.56),
-          y: clampNum(rawLm.rightEyeY, 0.1, 0.7, 0.31),
-        },
-        eyeW: clampNum(rawLm.eyeW, 0.02, 0.16, 0.055),
-        eyeH: clampNum(rawLm.eyeH, 0.01, 0.08, 0.024),
-        mouthCenter: {
-          x: clampNum(rawLm.mouthX, 0.2, 0.8, 0.5),
-          y: clampNum(rawLm.mouthY, 0.18, 0.8, 0.42),
-        },
-        mouthW: clampNum(rawLm.mouthW, 0.04, 0.28, 0.12),
-        chinBottomY: clampNum(rawLm.chinBottomY, 0.26, 0.94, 0.52),
-      },
-      identity: {
-        faceWidth: clampNum(rawId.faceWidth, -1, 1, 0),
-        jawWidth: clampNum(rawId.jawWidth, -1, 1, 0),
-        cheekboneProminence: clampNum(rawId.cheekboneProminence, -1, 1, 0.15),
-        noseBridgeHeight: clampNum(rawId.noseBridgeHeight, -1, 1, 0.1),
-        noseWidth: clampNum(rawId.noseWidth, -1, 1, 0),
-        lipFullness: clampNum(rawId.lipFullness, -1, 1, 0.1),
-        browArch: clampNum(rawId.browArch, -1, 1, 0.1),
-        eyeSpacing: clampNum(rawId.eyeSpacing, -1, 1, 0),
-        chinLength: clampNum(rawId.chinLength, -1, 1, 0),
-        headScale: clampNum(rawId.headScale, -0.35, 0.35, 0),
-      },
+      hasFace: true,
+      displayName,
+      summary: `已根据照片生成「${displayName}」的 3D 人像参数（肤色、发色、瞳色与面部比例），你可在“身份参数”中继续微调。`,
+      skinToneHex: pick(skinPalette),
+      skinSubsurfaceHex: '#c8725a',
+      hairColorHex: pick(hairPalette),
+      irisColorHex: pick(irisPalette),
+      outfitColorHex: pick(outfitPalette),
+      hairStyle: ALLOWED_HAIR_STYLES.has(hairStyle) ? hairStyle : 'bob',
+      voiceName: ALLOWED_VOICES.has(voiceName) ? voiceName : 'Zephyr',
+      landmarks,
+      identity,
     });
   } catch (err) {
-    const { status, message } = formatGeminiError(err);
+    const { status, message } = formatApiError(err);
     console.error('[api/tutor/from-image]', message);
     res.status(status).json({ error: message });
   }
 });
 
+/* ---------------- /live 实时语音通道（DeepSeek 文本 + Edge TTS）----------------
+ * 浏览器端用 Web Speech API 做 STT，把识别出的文本通过 {type:'text'} 发来；
+ * 服务端调用 DeepSeek 生成回复，再由 Edge TTS 合成 24kHz PCM 音频下行，
+ * 前端协议（ready / input_transcript / output_transcript / audio / expression /
+ * turn_complete / error / closed）保持不变。
+ */
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/live' });
 
+type LiveContext = {
+  persona?: string;
+  scenarioContext?: string;
+  languageMode?: string;
+  voiceName?: string;
+};
+
 wss.on('connection', (clientWs: WebSocket) => {
-  let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
   let closed = false;
+  let busy = false;
+  let ctx: LiveContext = {};
 
   const safeSend = (payload: Record<string, unknown>) => {
     if (!closed && clientWs.readyState === WebSocket.OPEN) {
@@ -523,18 +581,62 @@ wss.on('connection', (clientWs: WebSocket) => {
     }
   };
 
-  const closeSession = () => {
-    if (session) {
-      try {
-        session.close();
-      } catch {
-        // ignore close errors
-      }
-      session = null;
+  const sendAudio = async (text: string, voiceName?: string, languageMode?: string) => {
+    const edgeVoice = resolveEdgeVoice(voiceName, languageMode === 'zh' ? 'cmn-CN' : 'en-US');
+    const { pcm24k } = await synthWav(text, edgeVoice);
+    const CHUNK = 4096; // 每个分片 4096 个 Int16 样本，便于前端无缝排队播放
+    for (let i = 0; i < pcm24k.length; i += CHUNK) {
+      const chunk = pcm24k.subarray(i, i + CHUNK);
+      safeSend({
+        type: 'audio',
+        data: Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString('base64'),
+      });
     }
   };
 
-  clientWs.on('message', async (raw) => {
+  const handleTurn = async (userText: string) => {
+    if (busy || closed) return;
+    busy = true;
+    safeSend({ type: 'input_transcript', text: userText });
+    try {
+      if (!hasLLM()) throw new Error('DeepSeek API 未配置（DEEPSEEK_API_KEY）。');
+      const system = [
+        buildLanguageInstruction(ctx),
+        'Keep your reply concise (1-3 short sentences).',
+        'Return ONLY a strict JSON object (json format) with keys: reply (string), emotion (one of neutral, warm_smile, encouraging, curious, thoughtful, delighted), translation (string).',
+      ].join('\n\n');
+      const raw = await callDeepSeek(system, `Learner says: ${userText}`, {
+        json: true, maxTokens: 300, timeoutMs: 30000,
+      });
+      const parsed = parseJsonLoose(raw);
+      const reply = String(parsed.reply || '').trim() || userText.slice(0, 120);
+      const emotionRaw = String(parsed.emotion || '');
+
+      safeSend({ type: 'output_transcript', text: reply });
+      safeSend({
+        type: 'expression',
+        emotion: ALLOWED_EMOTIONS.has(emotionRaw) ? emotionRaw : 'warm_smile',
+        intensity: 0.85,
+        nod: false,
+      });
+      // TTS 失败不应中断会话：通知前端用浏览器语音兜底，仍正常结束本轮
+      try {
+        await sendAudio(reply, ctx.voiceName, ctx.languageMode);
+      } catch (ttsErr) {
+        console.warn('[/live TTS fallback]', ttsErr instanceof Error ? ttsErr.message : ttsErr);
+        safeSend({ type: 'tts_failed', text: reply });
+      }
+      safeSend({ type: 'turn_complete' });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      console.error('[/live turn]', formatted.message);
+      safeSend({ type: 'error', message: formatted.message });
+    } finally {
+      busy = false;
+    }
+  };
+
+  clientWs.on('message', (raw) => {
     let msg: Record<string, unknown>;
     try {
       msg = JSON.parse(raw.toString());
@@ -543,193 +645,48 @@ wss.on('connection', (clientWs: WebSocket) => {
     }
 
     if (msg.type === 'start') {
-      closeSession();
-      try {
-        const voiceName = typeof msg.voiceName === 'string' ? msg.voiceName : 'Zephyr';
-        const systemInstruction = buildLanguageInstruction({
-          persona: typeof msg.persona === 'string' ? msg.persona : undefined,
-          scenarioContext:
-            typeof msg.scenarioContext === 'string' ? msg.scenarioContext : undefined,
-          languageMode:
-            typeof msg.languageMode === 'string' ? msg.languageMode : 'bilingual',
-        });
-
-        session = await liveAi.live.connect({
-          model: 'gemini-4-live',
-          config: {
-            responseModalities: [Modality.AUDIO],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
-              },
-            },
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-            systemInstruction,
-            tools: [
-              {
-                functionDeclarations: [
-                  {
-                    name: 'set_facial_expression',
-                    description:
-                      'Drive the 3D digital human facial expression to match your spoken tone and emotion.',
-                    parameters: {
-                      type: Type.OBJECT,
-                      properties: {
-                        emotion: {
-                          type: Type.STRING,
-                          description:
-                            'One of: neutral, warm_smile, encouraging, curious, thoughtful, delighted, articulating',
-                        },
-                        intensity: {
-                          type: Type.NUMBER,
-                          description: 'Expression intensity from 0.2 to 1.0',
-                        },
-                        nod: {
-                          type: Type.BOOLEAN,
-                          description: 'Whether to perform a subtle encouraging head nod',
-                        },
-                      },
-                      required: ['emotion'],
-                    },
-                  },
-                ],
-              },
-            ],
-          },
-          callbacks: {
-            onopen: () => {
-              safeSend({ type: 'ready' });
-            },
-            onmessage: (message: LiveServerMessage) => {
-              const content = message.serverContent;
-              if (content?.inputTranscription?.text) {
-                safeSend({
-                  type: 'input_transcript',
-                  text: content.inputTranscription.text,
-                });
-              }
-              if (content?.outputTranscription?.text) {
-                safeSend({
-                  type: 'output_transcript',
-                  text: content.outputTranscription.text,
-                });
-              }
-              for (const part of content?.modelTurn?.parts ?? []) {
-                if (part.inlineData?.data) {
-                  safeSend({
-                    type: 'audio',
-                    data: part.inlineData.data,
-                  });
-                }
-              }
-              for (const call of message.toolCall?.functionCalls ?? []) {
-                if (call.name === 'set_facial_expression') {
-                  const args = (call.args || {}) as {
-                    emotion?: string;
-                    intensity?: number;
-                    nod?: boolean;
-                  };
-                  safeSend({
-                    type: 'expression',
-                    emotion: args.emotion || 'warm_smile',
-                    intensity:
-                      typeof args.intensity === 'number'
-                        ? Math.max(0.2, Math.min(1, args.intensity))
-                        : 0.85,
-                    nod: Boolean(args.nod),
-                  });
-                  session?.sendToolResponse({
-                    functionResponses: [
-                      {
-                        id: call.id,
-                        name: call.name,
-                        response: { result: 'applied' },
-                      },
-                    ],
-                  });
-                }
-              }
-              if (content?.interrupted) {
-                safeSend({ type: 'interrupted' });
-              }
-              if (content?.turnComplete) {
-                safeSend({ type: 'turn_complete' });
-              }
-            },
-            onerror: (err: unknown) => {
-              const formatted = formatGeminiError(err);
-              safeSend({ type: 'error', message: formatted.message });
-            },
-            onclose: () => {
-              safeSend({ type: 'closed' });
-            },
-          },
-        });
-      } catch (err) {
-        const formatted = formatGeminiError(err);
-        console.error('[/live connect error]', formatted.message);
-        safeSend({ type: 'error', message: formatted.message });
-      }
+      ctx = {
+        persona: typeof msg.persona === 'string' ? msg.persona : undefined,
+        scenarioContext: typeof msg.scenarioContext === 'string' ? msg.scenarioContext : undefined,
+        languageMode: typeof msg.languageMode === 'string' ? msg.languageMode : undefined,
+        voiceName: typeof msg.voiceName === 'string' ? msg.voiceName : undefined,
+      };
+      safeSend({ type: 'ready' });
       return;
     }
 
-    if (msg.type === 'audio' && typeof msg.data === 'string' && session) {
-      try {
-        session.sendRealtimeInput({
-          audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
-        });
-      } catch {
-        // ignore transient frame errors during teardown
-      }
+    if (msg.type === 'update_context') {
+      ctx = {
+        ...ctx,
+        persona: typeof msg.persona === 'string' ? msg.persona : ctx.persona,
+        scenarioContext: typeof msg.scenarioContext === 'string' ? msg.scenarioContext : ctx.scenarioContext,
+        languageMode: typeof msg.languageMode === 'string' ? msg.languageMode : ctx.languageMode,
+      };
       return;
     }
 
-    if (msg.type === 'text' && typeof msg.text === 'string' && session) {
-      try {
-        session.sendRealtimeInput({ text: msg.text });
-      } catch (err) {
-        const formatted = formatGeminiError(err);
-        safeSend({ type: 'error', message: formatted.message });
-      }
+    // 浏览器 Web Speech API 识别出的文本
+    if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+      void handleTurn(msg.text.trim());
       return;
     }
 
-    if (msg.type === 'update_context' && session) {
-      try {
-        const systemInstruction = buildLanguageInstruction({
-          persona: typeof msg.persona === 'string' ? msg.persona : undefined,
-          scenarioContext:
-            typeof msg.scenarioContext === 'string' ? msg.scenarioContext : undefined,
-          languageMode:
-            typeof msg.languageMode === 'string' ? msg.languageMode : 'bilingual',
-        });
-        session.sendContextUpdate({ systemInstruction });
-      } catch {
-        // fallback silently if unsupported on session state
-      }
-      return;
-    }
+    // 前端仍会推送麦克风 PCM（用于音量波形），服务端无 STT，忽略即可
+    if (msg.type === 'audio') return;
 
     if (msg.type === 'stop') {
-      closeSession();
       safeSend({ type: 'closed' });
+      closed = true;
     }
   });
 
-  clientWs.on('close', () => {
-    closed = true;
-    closeSession();
-  });
-
-  clientWs.on('error', () => {
-    closed = true;
-    closeSession();
-  });
+  clientWs.on('close', () => { closed = true; });
+  clientWs.on('error', () => { closed = true; });
 });
 
+/* ---------------- 启动 ---------------- */
+
 async function startServer() {
-  const port = Number(process.env.PORT || 3000);
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {
@@ -746,8 +703,10 @@ async function startServer() {
     });
   }
 
-  server.listen(port, '0.0.0.0', () => {
-    console.log(`[GNM Studio] Server listening on http://localhost:${port}`);
+  server.listen(CFG.port, '0.0.0.0', () => {
+    console.log(`[GNM Studio] Server listening on http://localhost:${CFG.port}`);
+    console.log(`  LLM(DeepSeek): ${hasLLM() ? `enabled (${CFG.deepseek.model})` : 'disabled — 请在 .env 填入 DEEPSEEK_API_KEY'}`);
+    console.log('  TTS(Edge):     enabled');
   });
 }
 

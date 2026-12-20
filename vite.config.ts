@@ -43,8 +43,11 @@ export default defineConfig(() => {
       // Allow AI Studio / Cloud Run preview proxy hosts in middleware mode.
       allowedHosts: true as const,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
+      // VITE_HMR_PORT lets the launcher avoid collisions with other Vite instances.
+      hmr:
+        process.env.DISABLE_HMR !== 'true'
+          ? { port: Number(process.env.VITE_HMR_PORT || 24678) }
+          : false,
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },

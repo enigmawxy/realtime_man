@@ -28,6 +28,19 @@ import { GnmViewport } from './components/GnmViewport';
 import { RealisticPortraitStage } from './components/RealisticPortraitStage';
 import { StudioDock } from './components/StudioDock';
 
+/** 浏览器 Web Speech API 的最小类型描述（TS DOM lib 未内置该接口） */
+type SpeechRecognitionLike = {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((e: any) => void) | null;
+  onerror: ((e: any) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('dialogue');
   const [dockExpanded, setDockExpanded] = useState(true);
@@ -80,6 +93,9 @@ export default function App() {
 
   const audioEngineRef = useRef<VoiceAudioEngine | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const recognitionActiveRef = useRef(false);
+  const recognitionPausedRef = useRef(false);
   const liveTutorDraftRef = useRef('');
   const liveUserDraftRef = useRef('');
   const customGlbNameRef = useRef('');
@@ -126,7 +142,108 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  /** 服务端 TTS 失败时的兜底：直接用浏览器内置语音朗读，保证一定能出声 */
+  const browserSpeak = useCallback(
+    (text: string) => {
+      if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+        setErrorBanner('语音合成失败，且当前浏览器不支持本地语音朗读。');
+        return;
+      }
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(text.slice(0, 500));
+        const lang = languageMode === 'zh' ? 'zh-CN' : 'en-US';
+        utter.lang = lang;
+        utter.rate = 1;
+        utter.pitch = 1;
+        const match = window.speechSynthesis
+          .getVoices()
+          .find((v) => v.lang.replace('_', '-').toLowerCase().startsWith(lang.slice(0, 2)));
+        if (match) utter.voice = match;
+        window.speechSynthesis.speak(utter);
+      } catch {
+        setErrorBanner('语音合成失败，无法使用本地语音朗读。');
+      }
+    },
+    [languageMode]
+  );
+
+  const stopRecognition = useCallback(() => {
+    recognitionActiveRef.current = false;
+    recognitionPausedRef.current = false;
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+  }, []);
+
+  const startRecognition = useCallback(
+    (ws: WebSocket, mode: LanguageMode) => {
+      const w = window as unknown as {
+        SpeechRecognition?: new () => SpeechRecognitionLike;
+        webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+      };
+      const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
+      if (!SR) {
+        setErrorBanner('当前浏览器不支持语音识别（建议 Chrome/Edge），请直接使用下方文字输入对话。');
+        return;
+      }
+      stopRecognition();
+      try {
+        const rec = new SR();
+        rec.lang = mode === 'zh' ? 'zh-CN' : mode === 'en' ? 'en-US' : 'en-US';
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.maxAlternatives = 1;
+        rec.onresult = (e: any) => {
+          for (let i = e.resultIndex; i < e.results.length; i++) {
+            const result = e.results[i];
+            const text = String(result?.[0]?.transcript || '').trim();
+            if (result.isFinal && text && rec.lang) {
+              if (ws.readyState === WebSocket.OPEN) {
+                // 新的 /live 通道：浏览器端 STT → 文本 → DeepSeek → Edge TTS
+                ws.send(JSON.stringify({ type: 'text', text }));
+              }
+            }
+          }
+        };
+        rec.onerror = (e: any) => {
+          if (e?.error === 'not-allowed' || e?.error === 'service-not-allowed') {
+            setErrorBanner('麦克风未授权，已切换为文字输入模式。');
+            stopRecognition();
+          }
+        };
+        rec.onend = () => {
+          // Chrome 静默后会自动停止；只要会话仍在线且未在播放导师语音就重启识别
+          if (
+            recognitionActiveRef.current &&
+            !recognitionPausedRef.current &&
+            ws.readyState === WebSocket.OPEN
+          ) {
+            try {
+              rec.start();
+            } catch {
+              // start 竞态忽略
+            }
+          }
+        };
+        recognitionRef.current = rec;
+        recognitionActiveRef.current = true;
+        rec.start();
+      } catch {
+        setErrorBanner('无法启动语音识别，请使用文字输入对话。');
+      }
+    },
+    [stopRecognition]
+  );
+
   const stopLiveSession = useCallback(() => {
+    stopRecognition();
     audioEngineRef.current?.stopMicCapture();
     audioEngineRef.current?.stopPlayback();
     if (wsRef.current) {
@@ -144,7 +261,7 @@ export default function App() {
     liveUserDraftRef.current = '';
     setLiveStatus('idle');
     setEmotion('warm_smile');
-  }, []);
+  }, [stopRecognition]);
 
   const startLiveSession = useCallback(async () => {
     setErrorBanner(null);
@@ -177,13 +294,13 @@ export default function App() {
 
       if (msg.type === 'ready') {
         try {
-          await audioEngineRef.current?.startMicCapture((base64Pcm16k) => {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'audio', data: base64Pcm16k }));
-            }
+          // 麦克风仅用于音量波形显示；语音识别在浏览器端完成（Web Speech API）。
+          await audioEngineRef.current?.startMicCapture(() => {
+            // 新的 /live 通道使用浏览器 STT，原始 PCM 不再上行。
           });
           setLiveStatus('connected');
           setEmotion('listening');
+          startRecognition(ws, languageMode);
         } catch {
           setErrorBanner('无法访问麦克风，请允许浏览器麦克风权限后重试，或直接使用文字输入对话。');
           stopLiveSession();
@@ -193,7 +310,22 @@ export default function App() {
       }
 
       if (msg.type === 'audio' && typeof msg.data === 'string') {
+        // 导师开始说话：暂停识别，避免回声被误当成用户输入
+        if (!recognitionPausedRef.current && recognitionActiveRef.current) {
+          recognitionPausedRef.current = true;
+          try {
+            recognitionRef.current?.stop();
+          } catch {
+            // ignore
+          }
+        }
         audioEngineRef.current?.queuePcm24k(msg.data);
+        return;
+      }
+
+      if (msg.type === 'tts_failed' && typeof msg.text === 'string') {
+        // 服务端 TTS 失败：用浏览器语音朗读本轮回复，不中断会话
+        browserSpeak(msg.text);
         return;
       }
 
@@ -259,6 +391,15 @@ export default function App() {
       }
 
       if (msg.type === 'turn_complete') {
+        // 数字人说完后再恢复识别，避免回声被误识别
+        recognitionPausedRef.current = false;
+        if (recognitionActiveRef.current) {
+          try {
+            recognitionRef.current?.start();
+          } catch {
+            // ignore
+          }
+        }
         const finalUser = liveUserDraftRef.current.trim();
         const finalTutor = liveTutorDraftRef.current.trim();
         setMessages((prev) =>
@@ -304,7 +445,7 @@ export default function App() {
         setLiveStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
       }
     };
-  }, [tutor, scenario, languageMode, emotion, stopLiveSession]);
+  }, [tutor, scenario, languageMode, emotion, stopLiveSession, startRecognition, browserSpeak]);
 
   const handleToggleLive = () => {
     if (liveStatus === 'connected' || liveStatus === 'connecting') {
@@ -329,18 +470,17 @@ export default function App() {
           }),
         });
         const data = await resp.json();
-        if (!resp.ok) {
-          setErrorBanner(data.error || '语音合成失败。');
+        if (!resp.ok || !data.audioBase64) {
+          // 服务端 TTS 失败（含 "TTS 未返回音频数据"）→ 回退浏览器语音，不打断对话
+          browserSpeak(text);
           return;
         }
-        if (data.audioBase64) {
-          await audioEngineRef.current?.playWavBase64(data.audioBase64);
-        }
+        await audioEngineRef.current?.playWavBase64(data.audioBase64);
       } catch {
-        setErrorBanner('无法播放导师语音，请检查网络连接。');
+        browserSpeak(text);
       }
     },
-    [tutor.voiceName, tutor.ttsLanguage, languageMode]
+    [tutor.voiceName, tutor.ttsLanguage, languageMode, browserSpeak]
   );
 
   const handleSendMessage = useCallback(
