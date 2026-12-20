@@ -162,23 +162,34 @@ export default function App() {
           window.clearTimeout(fallbackTimerRef.current);
           fallbackTimerRef.current = null;
         }
-        setFallbackSpeaking(true);
+        // 关键：口型动画只在语音真正开始播放后开启。
+        // 之前一调用就置 true，在 speechSynthesis 静默失败（无语音包/被策略拦截）时
+        // 会出现“只动嘴没声音”。onstart 是浏览器确认开始出声的可靠信号。
+        setFallbackSpeaking(false);
         const utter = new SpeechSynthesisUtterance(text.slice(0, 500));
         const lang = languageMode === 'zh' ? 'zh-CN' : 'en-US';
         utter.lang = lang;
         utter.rate = 1;
         utter.pitch = 1;
-        const match = window.speechSynthesis
-          .getVoices()
-          .find((v) => v.lang.replace('_', '-').toLowerCase().startsWith(lang.slice(0, 2)));
+        // Chrome 首次 getVoices() 可能为空，需等待 voiceschanged；这里尽力匹配，
+        // 匹配不到也用系统默认语音（仍可出声）。
+        const voices = window.speechSynthesis.getVoices();
+        const match = voices.find((v) =>
+          v.lang.replace('_', '-').toLowerCase().startsWith(lang.slice(0, 2))
+        );
         if (match) utter.voice = match;
         const stopFallback = () => {
           setFallbackSpeaking(false);
           fallbackTimerRef.current = null;
         };
+        utter.onstart = () => setFallbackSpeaking(true);
         utter.onend = stopFallback;
         utter.onerror = stopFallback;
-        fallbackTimerRef.current = window.setTimeout(stopFallback, Math.min(12000, Math.max(1800, text.length * 130)));
+        // 安全兜底：若迟迟没有 onstart，短超时后强制停止口型，避免无声干动嘴。
+        fallbackTimerRef.current = window.setTimeout(
+          stopFallback,
+          Math.min(12000, Math.max(1800, text.length * 130))
+        );
         window.speechSynthesis.speak(utter);
       } catch {
         setFallbackSpeaking(false);
@@ -480,22 +491,34 @@ export default function App() {
       try {
         setErrorBanner(null);
         setManualOverrideActive(false);
-        const resp = await fetch('/api/tutor/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text,
-            voice: tutor.voiceName,
-            language: languageMode === 'zh' ? 'cmn-CN' : tutor.ttsLanguage,
-          }),
-        });
-        const data = await resp.json();
-        if (!resp.ok || !data.audioBase64) {
-          // 服务端 TTS 失败（含 "TTS 未返回音频数据"）→ 回退浏览器语音，不打断对话
+        const payload = {
+          text,
+          voice: tutor.voiceName,
+          language: languageMode === 'zh' ? 'cmn-CN' : tutor.ttsLanguage,
+        };
+
+        // 服务端已做 3 次重试；这里再加一次“整体重试”，因为 Edge TTS 的抖动常是
+        // 瞬时的，换一个全新请求往往立刻成功，能显著减少退回浏览器语音的概率。
+        let audioBase64 = '';
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const resp = await fetch('/api/tutor/tts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json();
+          if (resp.ok && data.audioBase64) {
+            audioBase64 = data.audioBase64;
+            break;
+          }
+        }
+
+        if (!audioBase64) {
+          // 两次请求都失败 → 回退浏览器语音，不打断对话
           browserSpeak(text);
           return;
         }
-        await audioEngineRef.current?.playWavBase64(data.audioBase64);
+        await audioEngineRef.current?.playWavBase64(audioBase64);
       } catch {
         browserSpeak(text);
       }
@@ -609,6 +632,28 @@ export default function App() {
       );
     }
   };
+
+  // 加载服务端已保存的自定义人像（跨刷新/重启复用）
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/tutors')
+      .then((r) => (r.ok ? r.json() : Promise.resolve({ tutors: [] })))
+      .then((data: { tutors?: TutorProfile[] }) => {
+        if (!cancelled && Array.isArray(data.tutors)) {
+          setCustomTutors(data.tutors);
+          // 最近保存的自定义人像直接作为当前数字人，开箱即用
+          if (data.tutors.length > 0) {
+            handleSelectTutor(data.tutors[0]);
+          }
+        }
+      })
+      .catch(() => {
+        // 忽略：离线时仍可正常使用内置形象
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleSelectScenario = (next: ScenarioPreset) => {
     setScenario(next);
@@ -824,8 +869,26 @@ export default function App() {
           systemPersona: `You are ${data.displayName || 'a custom language tutor'}, a warm, articulate bilingual English and Mandarin tutor embodied as a real-time digital human customized from the user's photo. Keep spoken replies concise (1-3 sentences) and natural.`,
         };
 
-        setCustomTutors((prev) => [fittedTutor, ...prev].slice(0, 4));
-        setTutor(fittedTutor);
+        // 落盘保存，刷新/重启后仍可复用；失败时仍保留在当前会话中
+        let savedTutor: TutorProfile = fittedTutor;
+        try {
+          const saveResp = await fetch('/api/tutors', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ tutor: fittedTutor, imageBase64: base64 }),
+          });
+          const saveData = await saveResp.json();
+          if (saveResp.ok && saveData.tutor) {
+            savedTutor = saveData.tutor as TutorProfile;
+          } else {
+            console.warn('自定义人像保存失败，仅在当前会话有效：', saveData.error);
+          }
+        } catch {
+          console.warn('自定义人像保存失败，仅在当前会话有效。');
+        }
+
+        setCustomTutors((prev) => [savedTutor, ...prev.filter((t) => t.id !== savedTutor.id)].slice(0, 12));
+        setTutor(savedTutor);
         setIdentity(fittedTutor.identity);
         setManualOverrideActive(false);
         setAvatarMode('portrait');
@@ -868,6 +931,9 @@ export default function App() {
 
   const handleRemoveCustomTutor = (id: string) => {
     setCustomTutors((prev) => prev.filter((item) => item.id !== id));
+    fetch(`/api/tutors/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {
+      // 忽略：删除失败只影响下次加载
+    });
     if (tutor.id === id) {
       handleSelectTutor(TUTOR_PROFILES[0]);
     }

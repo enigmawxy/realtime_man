@@ -1,5 +1,6 @@
 import dotenv from 'dotenv';
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -284,11 +285,17 @@ app.post('/api/tutor/chat', async (req, res) => {
 
 /* ---------------- Edge TTS（免费，无需 key）---------------- */
 
+type TtsInstance = {
+  setMetadata: (v: string, f: unknown) => Promise<void>;
+  toStream: (t: string) => { audioStream: AsyncIterable<Buffer> };
+  close?: () => void;
+};
+
 type TtsModule = {
-  MsEdgeTTS: new () => {
-    setMetadata(voice: string, format: unknown): Promise<void>;
-    toStream(text: string): { audioStream: AsyncIterable<Buffer> };
-  };
+  MsEdgeTTS: new (options?: {
+    connectionTimeoutMs?: number;
+    synthesisTimeoutMs?: number;
+  }) => TtsInstance;
   OUTPUT_FORMAT: Record<string, unknown>;
 };
 
@@ -300,13 +307,13 @@ async function getTtsModule(): Promise<TtsModule> {
   return ttsModulePromise;
 }
 
-type TtsInstance = { setMetadata: (v: string, f: unknown) => Promise<void>; toStream: (t: string) => { audioStream: AsyncIterable<Buffer> } };
 const ttsCache = new Map<string, TtsInstance>();
 
 /** 创建一个全新的 Edge TTS 实例（失败时不写入缓存，避免坏实例被复用） */
 async function createTts(voice: string): Promise<TtsInstance> {
   const { MsEdgeTTS, OUTPUT_FORMAT } = await getTtsModule();
-  const tts = new MsEdgeTTS();
+  // 让库自身管理超时/截断检测：连接 10s、合成 25s（比原先外层 20s 竞态更可靠）。
+  const tts = new MsEdgeTTS({ connectionTimeoutMs: 10000, synthesisTimeoutMs: 25000 });
   await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
   return tts;
 }
@@ -319,9 +326,13 @@ async function getTts(voice: string): Promise<TtsInstance> {
   return tts;
 }
 
-/** 丢弃缓存实例，下次强制重建（stream 为空时调用） */
+/** 丢弃并关闭缓存实例，释放底层 WebSocket（失败/截断时调用） */
 function dropTts(voice: string) {
-  ttsCache.delete(voice);
+  const tts = ttsCache.get(voice);
+  if (tts) {
+    try { tts.close?.(); } catch { /* ignore */ }
+    ttsCache.delete(voice);
+  }
 }
 
 function encodeWav(int16: Int16Array, sampleRate = 24000): Buffer {
@@ -344,56 +355,22 @@ function encodeWav(int16: Int16Array, sampleRate = 24000): Buffer {
   return buf;
 }
 
-/** 合成语音：MP3 → PCM 24kHz → WAV（带重试与坏实例自愈） */
-async function synthWav(text: string, voice: string): Promise<{ wav: Buffer; pcm24k: Int16Array; ms: number }> {
-  const MAX_ATTEMPTS = 3;
-  let mp3 = Buffer.alloc(0);
-  let lastErr: unknown = null;
-
-  // Edge TTS 偶发返回空流 / WebSocket 抖动：重试并强制重建实例
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    try {
-      // 重试时丢弃缓存实例，用全新连接重试
-      if (attempt > 1) dropTts(voice);
-      const tts = await getTts(voice);
-      const { audioStream } = tts.toStream(text.slice(0, 1000));
-
-      const chunks: Buffer[] = [];
-      // 单次流读取加超时，避免卡死
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          (async () => {
-            for await (const chunk of audioStream) chunks.push(Buffer.from(chunk));
-          })(),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error('TTS 流读取超时')), 20000);
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-
-      mp3 = Buffer.concat(chunks);
-      if (mp3.length) break;
-      lastErr = new Error('TTS 未返回音频数据');
-    } catch (err) {
-      lastErr = err;
-      dropTts(voice);
-    }
-    console.warn(`[TTS] 第 ${attempt}/${MAX_ATTEMPTS} 次合成失败 (${voice}):`, lastErr instanceof Error ? lastErr.message : lastErr);
-  }
-
-  if (!mp3.length) {
-    throw new Error(`TTS 未返回音频数据（已重试 ${MAX_ATTEMPTS} 次）：${lastErr instanceof Error ? lastErr.message : ''}`);
-  }
-
+/** 把 MP3 解码并重采样为 24kHz PCM16；返回 null 表示解码失败/空音频 */
+async function decodeMp3(mp3: Buffer): Promise<{ pcm24k: Int16Array; ms: number } | null> {
+  if (!mp3.length) return null;
   const { MPEGDecoder } = await import('mpg123-decoder');
   const decoder = new MPEGDecoder();
   await decoder.ready;
-  const { channelData, samplesDecoded, sampleRate } = decoder.decode(new Uint8Array(mp3));
-  decoder.free();
-  if (!samplesDecoded || !channelData?.length) throw new Error('音频解码失败');
+  let decoded: ReturnType<typeof decoder.decode>;
+  try {
+    decoded = decoder.decode(new Uint8Array(mp3));
+  } catch {
+    return null;
+  } finally {
+    decoder.free();
+  }
+  const { channelData, samplesDecoded, sampleRate } = decoded;
+  if (!samplesDecoded || !channelData?.length) return null;
 
   const f32 = channelData[0];
   const inRate = sampleRate || 24000;
@@ -409,11 +386,68 @@ async function synthWav(text: string, voice: string): Promise<{ wav: Buffer; pcm
     const v = a + (b - a) * frac;
     out[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
   }
-  return {
-    wav: encodeWav(out, 24000),
-    pcm24k: out,
-    ms: Math.round((samplesDecoded / inRate) * 1000),
-  };
+  return { pcm24k: out, ms: Math.round((samplesDecoded / inRate) * 1000) };
+}
+
+/**
+ * 合成语音：MP3 → PCM 24kHz → WAV（带重试、坏实例自愈、截断音频检测）
+ *
+ * 关键点：
+ * - 超时交给 msedge-tts 库自身（synthesisTimeoutMs），不再用外层 Promise.race
+ *   竞态——否则超时后底层流仍在后台写入，会产生“半截音频被当成成功”的问题。
+ * - 每次重试都丢弃并 close 旧实例，避免坏 WebSocket 被复用。
+ * - 解码后按文本长度做时长下限校验，明显偏短＝流被截断，重试而不是返回短音。
+ */
+async function synthWav(text: string, voice: string): Promise<{ wav: Buffer; pcm24k: Int16Array; ms: number }> {
+  const MAX_ATTEMPTS = 3;
+  // 保守下限：只用于拦截“整句却只回来几百毫秒”的明显截断，避免误伤短句。
+  // 正常英文约 40~50ms/字符、中文约 200~300ms/字符；这里取 90ms/字符、上限 700ms。
+  const minMs = Math.min(700, Math.max(250, text.replace(/\s/g, '').length * 90));
+  let lastErr: unknown = null;
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      if (attempt > 1) dropTts(voice);
+      const tts = await getTts(voice);
+      const { audioStream } = tts.toStream(text.slice(0, 1000));
+
+      const chunks: Buffer[] = [];
+      // 库的流在提前关闭/超时/WS 错误时会 destroy(err)，for-await 会抛错，
+      // 从而 reliable 地走到 catch，而不是静默拿到半截数据。
+      for await (const chunk of audioStream) chunks.push(Buffer.from(chunk));
+
+      const mp3 = Buffer.concat(chunks);
+      if (!mp3.length) throw new Error('TTS 未返回音频数据');
+
+      const decoded = await decodeMp3(mp3);
+      if (!decoded) throw new Error('音频解码失败');
+
+      // 截断检测：时长明显低于文本所需 → 视为半截音频，丢弃并重试
+      if (decoded.ms < minMs) {
+        throw new Error(`音频疑似被截断（${decoded.ms}ms < 预期 ${Math.round(minMs)}ms）`);
+      }
+
+      return { wav: encodeWav(decoded.pcm24k, 24000), pcm24k: decoded.pcm24k, ms: decoded.ms };
+    } catch (err) {
+      lastErr = err;
+      dropTts(voice);
+      console.warn(`[TTS] 第 ${attempt}/${MAX_ATTEMPTS} 次合成失败 (${voice}):`, err instanceof Error ? err.message : err);
+    }
+  }
+
+  throw new Error(`TTS 合成失败（已重试 ${MAX_ATTEMPTS} 次）：${lastErr instanceof Error ? lastErr.message : ''}`);
+}
+
+/**
+ * 根据文本内容判断主要语言：含有汉字即视为中文。
+ * 这是稳定性的关键：前端传来的 language 只是“导师偏好”，但双语模式下导师
+ * 可能用中文回复却带着 en-US 的语言提示；把中文文本喂给英语音色会得到空音频流。
+ */
+function detectTextLanguage(text: string): 'zh' | 'en' {
+  const han = (text.match(/[\u3400-\u9FFF]/g) || []).length;
+  const latin = (text.match(/[A-Za-z]/g) || []).length;
+  // 出现汉字且汉字数量不少于拉丁字母的 1/3 → 判定中文
+  return han > 0 && han >= latin / 3 ? 'zh' : 'en';
 }
 
 /** 前端传 Gemini 音色名 / 语言码 → Edge TTS 音色 */
@@ -443,13 +477,32 @@ app.post('/api/tutor/tts', async (req, res) => {
       res.status(400).json({ error: 'Missing text for TTS.' });
       return;
     }
-    const edgeVoice = resolveEdgeVoice(voice, language);
-    const { wav } = await synthWav(text.trim(), edgeVoice);
-    res.json({ audioBase64: wav.toString('base64'), mimeType: 'audio/wav' });
+    const cleanText = text.trim();
+    // 以文本实际语言为准（而非前端的导师语言偏好），避免中英音色错配导致空音频。
+    const detected = detectTextLanguage(cleanText);
+    const primaryVoice = resolveEdgeVoice(voice, detected === 'zh' ? 'cmn-CN' : language);
+    const fallbackVoice = resolveEdgeVoice(voice, detected === 'zh' ? 'en-US' : 'cmn-CN');
+
+    let wav: Buffer | null = null;
+    try {
+      ({ wav } = await synthWav(cleanText, primaryVoice));
+    } catch (primaryErr) {
+      console.warn(`[api/tutor/tts] 主音色 ${primaryVoice} 失败，尝试备选 ${fallbackVoice}:`,
+        primaryErr instanceof Error ? primaryErr.message : primaryErr);
+      // 主音色失败 → 用另一语种音色再试一次（覆盖语言检测边界情况）
+      try {
+        ({ wav } = await synthWav(cleanText, fallbackVoice));
+      } catch {
+        throw primaryErr;
+      }
+    }
+    res.json({ audioBase64: wav!.toString('base64'), mimeType: 'audio/wav' });
   } catch (err) {
-    const { status, message } = formatApiError(err);
+    const { message } = formatApiError(err);
     console.error('[api/tutor/tts]', message);
-    res.status(status).json({ error: `语音合成失败：${message}` });
+    // TTS 是可降级的外部服务：用 503 明确表示“暂不可用”，前端据此回退浏览器语音。
+    // 不再用默认 502（Bad Gateway），避免误导为网关故障。
+    res.status(503).json({ error: `语音合成失败：${message}` });
   }
 });
 
@@ -554,6 +607,103 @@ app.post('/api/tutor/from-image', async (req, res) => {
   }
 });
 
+/* ---------------- 自定义人像持久化（落盘，可跨刷新/重启复用）----------------
+ * 目录：data/tutors/
+ *   - index.json       保存的 TutorProfile 数组（含服务端图片 URL）
+ *   - <id>.jpg         对应的 896x1200 人像图片
+ * --------------------------------------------------------------------------- */
+const TUTORS_DIR = path.resolve(__dirname, 'data', 'tutors');
+const TUTORS_INDEX = path.join(TUTORS_DIR, 'index.json');
+const SAFE_ID = /^[A-Za-z0-9_-]{1,80}$/;
+
+type StoredTutor = Record<string, unknown> & { id: string };
+
+function ensureTutorsDir() {
+  if (!fs.existsSync(TUTORS_DIR)) fs.mkdirSync(TUTORS_DIR, { recursive: true });
+}
+
+function readTutorsIndex(): StoredTutor[] {
+  try {
+    ensureTutorsDir();
+    if (!fs.existsSync(TUTORS_INDEX)) return [];
+    const parsed = JSON.parse(fs.readFileSync(TUTORS_INDEX, 'utf8'));
+    return Array.isArray(parsed) ? (parsed as StoredTutor[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeTutorsIndex(list: StoredTutor[]) {
+  ensureTutorsDir();
+  fs.writeFileSync(TUTORS_INDEX, JSON.stringify(list, null, 2), 'utf8');
+}
+
+// 图片静态服务必须在 Vite/SPA 中间件之前注册
+app.use('/api/tutors/asset', express.static(TUTORS_DIR, { fallthrough: true, maxAge: '1d' }));
+
+app.get('/api/tutors', (_req, res) => {
+  res.json({ tutors: readTutorsIndex() });
+});
+
+app.post('/api/tutors', (req, res) => {
+  try {
+    const { tutor, imageBase64 } = req.body as {
+      tutor?: StoredTutor; imageBase64?: string;
+    };
+    if (!tutor || typeof tutor.id !== 'string' || !SAFE_ID.test(tutor.id)) {
+      res.status(400).json({ error: '形象数据无效（id 不合法）。' });
+      return;
+    }
+    const cleanBase64 =
+      typeof imageBase64 === 'string'
+        ? imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '')
+        : '';
+    if (!cleanBase64 || cleanBase64.length > 4_000_000) {
+      res.status(413).json({ error: '图片数据无效或过大。' });
+      return;
+    }
+
+    ensureTutorsDir();
+    const imageName = `${tutor.id}.jpg`;
+    fs.writeFileSync(path.join(TUTORS_DIR, imageName), Buffer.from(cleanBase64, 'base64'));
+
+    const assetUrl = `/api/tutors/asset/${imageName}`;
+    const stored: StoredTutor = {
+      ...tutor,
+      portraitUrl: assetUrl,
+      previewImageUrl: assetUrl,
+    };
+    const list = readTutorsIndex().filter((t) => t.id !== tutor.id);
+    list.unshift(stored);
+    writeTutorsIndex(list.slice(0, 12));
+
+    console.log(`[api/tutors] saved "${tutor.id}" (${list.length} total)`);
+    res.json({ ok: true, tutor: stored });
+  } catch (err) {
+    const { status, message } = formatApiError(err);
+    console.error('[api/tutors]', message);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.delete('/api/tutors/:id', (req, res) => {
+  try {
+    const id = req.params.id;
+    if (!SAFE_ID.test(id)) {
+      res.status(400).json({ error: '形象 ID 不合法。' });
+      return;
+    }
+    writeTutorsIndex(readTutorsIndex().filter((t) => t.id !== id));
+    const imagePath = path.join(TUTORS_DIR, `${id}.jpg`);
+    if (fs.existsSync(imagePath)) fs.unlinkSync(imagePath);
+    res.json({ ok: true });
+  } catch (err) {
+    const { status, message } = formatApiError(err);
+    console.error('[api/tutors/:id]', message);
+    res.status(status).json({ error: message });
+  }
+});
+
 /* ---------------- /live 实时语音通道（DeepSeek 文本 + Edge TTS）----------------
  * 浏览器端用 Web Speech API 做 STT，把识别出的文本通过 {type:'text'} 发来；
  * 服务端调用 DeepSeek 生成回复，再由 Edge TTS 合成 24kHz PCM 音频下行，
@@ -582,8 +732,21 @@ wss.on('connection', (clientWs: WebSocket) => {
   };
 
   const sendAudio = async (text: string, voiceName?: string, languageMode?: string) => {
-    const edgeVoice = resolveEdgeVoice(voiceName, languageMode === 'zh' ? 'cmn-CN' : 'en-US');
-    const { pcm24k } = await synthWav(text, edgeVoice);
+    // 与文字对话一致：按文本实际语言选音色，避免中英错配导致空音频
+    const detected = detectTextLanguage(text);
+    const langHint = detected === 'zh' ? 'cmn-CN' : languageMode === 'zh' ? 'cmn-CN' : 'en-US';
+    const primaryVoice = resolveEdgeVoice(voiceName, langHint);
+    const fallbackVoice = resolveEdgeVoice(voiceName, detected === 'zh' ? 'en-US' : 'cmn-CN');
+    let pcm24k: Int16Array;
+    try {
+      ({ pcm24k } = await synthWav(text, primaryVoice));
+    } catch (primaryErr) {
+      try {
+        ({ pcm24k } = await synthWav(text, fallbackVoice));
+      } catch {
+        throw primaryErr;
+      }
+    }
     const CHUNK = 4096; // 每个分片 4096 个 Int16 样本，便于前端无缝排队播放
     for (let i = 0; i < pcm24k.length; i += CHUNK) {
       const chunk = pcm24k.subarray(i, i + CHUNK);
