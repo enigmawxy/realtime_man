@@ -4,6 +4,7 @@ import {
   ChevronUp,
   Copy,
   Check,
+  Crosshair,
   ExternalLink,
   History,
   ImagePlus,
@@ -28,6 +29,7 @@ import type {
   LanguageMode,
   LiveConnectionStatus,
   OpenXRWeights,
+  PortraitLandmarks,
   RenderMode,
   ScenarioPreset,
   SceneBackdropId,
@@ -91,6 +93,13 @@ interface StudioDockProps {
   onChangeBackdrop: (id: SceneBackdropId) => void;
   avatarMode: AvatarMode;
   onChangeAvatarMode: (mode: AvatarMode) => void;
+  onChangeLandmarks: (next: PortraitLandmarks) => void;
+  onRedetectLandmarks: () => void;
+  onSaveLandmarks: () => void;
+  isSavingLandmarks: boolean;
+  landmarksDirty: boolean;
+  showLandmarkGuides: boolean;
+  onToggleLandmarkGuides: () => void;
 }
 
 const IDENTITY_SLIDERS: Array<{ key: keyof GnmIdentityParams; label: string; min: number; max: number }> = [
@@ -114,6 +123,50 @@ const QUICK_EMOTIONS: EmotionState[] = [
   'thoughtful',
   'delighted',
 ];
+
+const FALLBACK_LANDMARKS: PortraitLandmarks = {
+  leftEye: { x: 0.442, y: 0.313 },
+  rightEye: { x: 0.573, y: 0.31 },
+  eyeW: 0.056,
+  eyeH: 0.017,
+  mouthCenter: { x: 0.509, y: 0.417 },
+  mouthW: 0.128,
+  chinBottomY: 0.491,
+};
+
+type LandmarkSliderProps = {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onChange: (v: number) => void;
+};
+
+const LandmarkSlider: React.FC<LandmarkSliderProps> = ({
+  label,
+  value,
+  min,
+  max,
+  step,
+  onChange,
+}) => (
+  <label className="flex flex-col gap-1">
+    <div className="flex items-center justify-between text-[11px]">
+      <span className="text-[#cbd5e1]">{label}</span>
+      <span className="font-mono tabular-nums text-[#93c5fd]">{value.toFixed(3)}</span>
+    </div>
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      onChange={(e) => onChange(Number(e.target.value))}
+      className="studio-range"
+    />
+  </label>
+);
 
 export const StudioDock: React.FC<StudioDockProps> = ({
   activeTab,
@@ -162,9 +215,17 @@ export const StudioDock: React.FC<StudioDockProps> = ({
   onChangeBackdrop,
   avatarMode,
   onChangeAvatarMode,
+  onChangeLandmarks,
+  onRedetectLandmarks,
+  onSaveLandmarks,
+  isSavingLandmarks,
+  landmarksDirty,
+  showLandmarkGuides,
+  onToggleLandmarkGuides,
 }) => {
   const [gnmSubTab, setGnmSubTab] = useState<'expression' | 'identity' | 'phonetics'>('phonetics');
   const [showHistory, setShowHistory] = useState(false);
+  const [showLandmarkTuner, setShowLandmarkTuner] = useState(false);
   const [copiedJson, setCopiedJson] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -195,8 +256,15 @@ export const StudioDock: React.FC<StudioDockProps> = ({
 
   const activePrompts = suggestedReplies.length > 0 ? suggestedReplies : scenario.starterPrompts;
 
+  const activeLandmarks = tutor.landmarks ?? FALLBACK_LANDMARKS;
+  const updatePoint = (key: 'mouthCenter' | 'leftEye' | 'rightEye', axis: 'x' | 'y', value: number) =>
+    onChangeLandmarks({
+      ...activeLandmarks,
+      [key]: { ...activeLandmarks[key], [axis]: value },
+    });
+
   return (
-    <div className="pointer-events-none fixed bottom-0 right-0 top-20 z-20 flex w-[420px] max-w-[92vw] flex-col items-stretch justify-end px-3 pb-4">
+    <div className="pointer-events-none fixed bottom-0 right-0 top-20 z-20 flex w-[560px] max-w-[92vw] flex-col items-stretch justify-end px-3 pb-4">
       <input
         ref={photoInputRef}
         type="file"
@@ -288,6 +356,83 @@ export const StudioDock: React.FC<StudioDockProps> = ({
               ))
             )}
           </div>
+        </div>
+      )}
+
+      {/* Mouth landmark fine-tuner popover */}
+      {showLandmarkTuner && dockExpanded && activeTab === 'dialogue' && (
+        <div
+          className="pointer-events-auto mb-2 w-full rounded-xl border border-[#fbbf24]/25 p-4 shadow-2xl"
+          style={{ backgroundColor: 'rgba(13, 17, 24, 0.96)' }}
+        >
+          <div className="mb-3 flex items-center justify-between border-b border-white/10 pb-2">
+            <div className="flex items-center gap-2">
+              <Crosshair className="h-4 w-4 text-[#fbbf24]" />
+              <span className="text-sm font-medium text-[#edf0f5]">嘴型定位微调</span>
+              {landmarksDirty && (
+                <span className="rounded bg-[#fbbf24]/15 px-1.5 py-0.5 text-[10px] text-[#fbbf24]">
+                  未保存
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowLandmarkTuner(false)}
+              className="rounded-md p-1 text-[#94a3b8] transition-colors hover:bg-white/10 hover:text-white"
+              aria-label="关闭嘴型微调"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <p className="mb-3 text-[11px] leading-relaxed text-[#94a3b8]">
+            打开「显示定位标记」后，人像上的红圈=嘴中心、蓝色横线=嘴宽、紫线=下巴、绿点=眼睛。拖动滑块让标记贴合真实五官，嘴型即可对准。
+          </p>
+
+          <div className="mb-3 grid grid-cols-2 gap-x-5 gap-y-2.5">
+            <LandmarkSlider label="嘴中心 · 左右" value={activeLandmarks.mouthCenter.x} min={0.2} max={0.8} step={0.002} onChange={(v) => updatePoint('mouthCenter', 'x', v)} />
+            <LandmarkSlider label="嘴中心 · 上下" value={activeLandmarks.mouthCenter.y} min={0.25} max={0.85} step={0.002} onChange={(v) => updatePoint('mouthCenter', 'y', v)} />
+            <LandmarkSlider label="嘴宽" value={activeLandmarks.mouthW} min={0.04} max={0.3} step={0.002} onChange={(v) => onChangeLandmarks({ ...activeLandmarks, mouthW: v })} />
+            <LandmarkSlider label="下巴位置" value={activeLandmarks.chinBottomY} min={0.3} max={0.98} step={0.002} onChange={(v) => onChangeLandmarks({ ...activeLandmarks, chinBottomY: v })} />
+            <LandmarkSlider label="左眼 · 上下" value={activeLandmarks.leftEye.y} min={0.1} max={0.6} step={0.002} onChange={(v) => updatePoint('leftEye', 'y', v)} />
+            <LandmarkSlider label="右眼 · 上下" value={activeLandmarks.rightEye.y} min={0.1} max={0.6} step={0.002} onChange={(v) => updatePoint('rightEye', 'y', v)} />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-3">
+            <button
+              type="button"
+              onClick={onToggleLandmarkGuides}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                showLandmarkGuides
+                  ? 'border-[#60a5fa]/60 bg-[#60a5fa]/15 text-[#93c5fd]'
+                  : 'border-white/10 bg-white/[0.04] text-[#cbd5e1] hover:bg-white/[0.1]'
+              }`}
+            >
+              {showLandmarkGuides ? '隐藏定位标记' : '显示定位标记'}
+            </button>
+            <button
+              type="button"
+              onClick={onRedetectLandmarks}
+              disabled={isPhotoFitting}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-[#cbd5e1] transition-colors hover:bg-white/[0.1] disabled:opacity-50"
+            >
+              {isPhotoFitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+              重新识别
+            </button>
+            <button
+              type="button"
+              onClick={onSaveLandmarks}
+              disabled={isSavingLandmarks || !tutor.isCustomPhoto}
+              className="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-[#60a5fa]/50 bg-[#2563eb] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1d4ed8] disabled:opacity-50"
+              title={tutor.isCustomPhoto ? '保存后刷新仍生效' : '内置导师不可保存微调'}
+            >
+              {isSavingLandmarks ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+              保存微调
+            </button>
+          </div>
+          {!tutor.isCustomPhoto && (
+            <p className="mt-2 text-[11px] text-[#fbbf24]">当前为内置导师，微调仅本次会话有效；上传照片生成自定义形象后可永久保存。</p>
+          )}
         </div>
       )}
 
@@ -470,6 +615,19 @@ export const StudioDock: React.FC<StudioDockProps> = ({
                         <ImagePlus className="h-3.5 w-3.5" />
                       )}
                       <span>{isPhotoFitting ? '正在识别人像...' : '上传照片换人像'}</span>
+                    </button>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowLandmarkTuner((prev) => !prev)}
+                      className={`inline-flex items-center gap-1 text-xs underline-offset-4 transition-colors hover:text-white hover:underline whitespace-nowrap ${
+                        showLandmarkTuner ? 'text-[#fbbf24]' : 'text-[#94a3b8]'
+                      }`}
+                      title="手动校正嘴部定位点"
+                    >
+                      <Crosshair className="h-3.5 w-3.5" />
+                      <span>嘴型微调</span>
+                      {landmarksDirty && <span className="ml-0.5 text-[#fbbf24]">●</span>}
                     </button>
                     <span aria-hidden="true">·</span>
                     <button

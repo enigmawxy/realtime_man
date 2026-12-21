@@ -18,6 +18,7 @@ interface RealisticPortraitStageProps {
   headNodTrigger: number;
   audioEngineRef: React.MutableRefObject<VoiceAudioEngine | null>;
   fallbackSpeaking?: boolean;
+  showLandmarkGuides?: boolean;
   onLiveWeightsSample?: (weights: OpenXRWeights) => void;
 }
 
@@ -29,6 +30,88 @@ const DEFAULT_LANDMARKS: PortraitLandmarks = {
   mouthCenter: { x: 0.509, y: 0.417 },
   mouthW: 0.128,
   chinBottomY: 0.491,
+};
+
+/**
+ * 可视化定位点覆盖层：十字=嘴中心，横线=嘴宽，竖线=下巴 Y，圆点=双眼。
+ * 容器宽高比与图片一致（object-cover 无裁切），归一化坐标可直接映射为百分比。
+ */
+const LandmarkGuides: React.FC<{ landmarks: PortraitLandmarks }> = ({ landmarks }) => {
+  const pct = (v: number) => `${(v * 100).toFixed(2)}%`;
+  const mark = 'pointer-events-none absolute';
+  return (
+    <div className="pointer-events-none absolute inset-0 z-[3]">
+      {/* 嘴宽横线 + 两端端点 */}
+      <div
+        className={mark}
+        style={{
+          left: pct(landmarks.mouthCenter.x - landmarks.mouthW / 2),
+          top: pct(landmarks.mouthCenter.y),
+          width: pct(landmarks.mouthW),
+          height: '2px',
+          backgroundColor: 'rgba(96, 165, 250, 0.9)',
+        }}
+      />
+      {[landmarks.mouthCenter.x - landmarks.mouthW / 2, landmarks.mouthCenter.x + landmarks.mouthW / 2].map(
+        (x, i) => (
+          <div
+            key={`mw-${i}`}
+            className={`${mark} rounded-full`}
+            style={{
+              left: pct(x),
+              top: pct(landmarks.mouthCenter.y),
+              width: '8px',
+              height: '8px',
+              transform: 'translate(-50%, -50%)',
+              border: '1px solid rgba(255,255,255,0.9)',
+              backgroundColor: 'rgba(96, 165, 250, 0.9)',
+            }}
+          />
+        )
+      )}
+      {/* 嘴中心十字 */}
+      <div
+        className={mark}
+        style={{
+          left: pct(landmarks.mouthCenter.x),
+          top: pct(landmarks.mouthCenter.y),
+          width: '18px',
+          height: '18px',
+          transform: 'translate(-50%, -50%)',
+          border: '2px solid rgba(248, 113, 113, 0.95)',
+          borderRadius: '50%',
+        }}
+      />
+      {/* 下巴 Y 参考线 */}
+      <div
+        className={mark}
+        style={{
+          left: 0,
+          top: pct(landmarks.chinBottomY),
+          width: '100%',
+          height: '1px',
+          backgroundImage:
+            'repeating-linear-gradient(to right, rgba(167,139,250,0.7) 0 6px, transparent 6px 12px)',
+        }}
+      />
+      {/* 双眼定位点 */}
+      {[landmarks.leftEye, landmarks.rightEye].map((eye, i) => (
+        <div
+          key={`eye-${i}`}
+          className={mark}
+          style={{
+            left: pct(eye.x),
+            top: pct(eye.y),
+            width: '10px',
+            height: '10px',
+            transform: 'translate(-50%, -50%)',
+            border: '2px solid rgba(134, 239, 172, 0.9)',
+            borderRadius: '50%',
+          }}
+        />
+      ))}
+    </div>
+  );
 };
 
 const VERT_SHADER_SRC = `
@@ -386,6 +469,7 @@ export const RealisticPortraitStage: React.FC<RealisticPortraitStageProps> = ({
   headNodTrigger,
   audioEngineRef,
   fallbackSpeaking = false,
+  showLandmarkGuides = false,
   onLiveWeightsSample,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -710,6 +794,9 @@ export const RealisticPortraitStage: React.FC<RealisticPortraitStageProps> = ({
                 webglReady ? 'opacity-100' : 'opacity-0'
               }`}
             />
+            {showLandmarkGuides && (
+              <LandmarkGuides landmarks={tutor.landmarks ?? DEFAULT_LANDMARKS} />
+            )}
           </>
         ) : (
           <div className="flex h-full w-full items-center justify-center bg-[#181d26] text-sm text-[#94a3b8]">

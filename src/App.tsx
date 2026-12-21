@@ -10,6 +10,7 @@ import type {
   LanguageMode,
   LiveConnectionStatus,
   OpenXRWeights,
+  PortraitLandmarks,
   RenderMode,
   ScenarioPreset,
   SceneBackdropId,
@@ -93,6 +94,10 @@ export default function App() {
   const [customTutors, setCustomTutors] = useState<TutorProfile[]>([]);
   const [isPhotoFitting, setIsPhotoFitting] = useState(false);
   const [isDraggingImage, setIsDraggingImage] = useState(false);
+  // 嘴型定位微调：是否显示定位标记 + 是否有未保存的改动
+  const [showLandmarkGuides, setShowLandmarkGuides] = useState(false);
+  const [landmarksDirty, setLandmarksDirty] = useState(false);
+  const [isSavingLandmarks, setIsSavingLandmarks] = useState(false);
 
   const audioEngineRef = useRef<VoiceAudioEngine | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -611,6 +616,8 @@ export default function App() {
     setIdentity(next.identity);
     setLanguageMode(next.defaultLanguageMode);
     setEmotion('warm_smile');
+    setLandmarksDirty(false);
+    setShowLandmarkGuides(false);
     setHeadNodTrigger((n) => n + 1);
     setMessages([
       {
@@ -713,6 +720,65 @@ export default function App() {
     setManualOverrideActive(false);
     setManualWeights({});
     setEmotion('warm_smile');
+  };
+
+  // 实时微调当前形象的面部定位点（写入 tutor.landmarks，shader 下一帧即生效）
+  const handleChangeLandmarks = (next: PortraitLandmarks) => {
+    setTutor((prev) => ({ ...prev, landmarks: next }));
+    setLandmarksDirty(true);
+  };
+
+  // 从原始人像图片重新跑一次 MediaPipe 检测，恢复自动定位
+  const handleRedetectLandmarks = async () => {
+    const url = tutor.portraitUrl || tutor.previewImageUrl;
+    if (!url) {
+      setErrorBanner('当前形象没有可用的人像图片，无法重新识别。');
+      return;
+    }
+    setIsPhotoFitting(true);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('无法加载当前人像图片'));
+        el.src = url;
+      });
+      const detected = await detectPortraitLandmarks(img);
+      handleChangeLandmarks(detected);
+      setShowLandmarkGuides(true);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : '重新识别失败，请上传正面清晰照片。'
+      );
+    } finally {
+      setIsPhotoFitting(false);
+    }
+  };
+
+  // 把微调后的定位点持久化到服务端（仅自定义人像）
+  const handleSaveLandmarks = async () => {
+    if (!tutor.isCustomPhoto) {
+      setErrorBanner('仅自定义照片人像可保存微调；内置导师的定位点请勿修改。');
+      return;
+    }
+    setIsSavingLandmarks(true);
+    try {
+      const resp = await fetch(`/api/tutors/${tutor.id}/landmarks`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ landmarks: tutor.landmarks }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || '保存失败');
+      setCustomTutors((prev) =>
+        prev.map((t) => (t.id === tutor.id ? { ...t, landmarks: tutor.landmarks } : t))
+      );
+      setLandmarksDirty(false);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : '保存定位点失败。');
+    } finally {
+      setIsSavingLandmarks(false);
+    }
   };
 
   const handleRandomizeIdentity = () => {
@@ -996,6 +1062,7 @@ export default function App() {
             headNodTrigger={headNodTrigger}
             audioEngineRef={audioEngineRef}
             fallbackSpeaking={fallbackSpeaking}
+            showLandmarkGuides={showLandmarkGuides}
             onLiveWeightsSample={setLiveSampleWeights}
           />
         ) : (
@@ -1104,7 +1171,7 @@ export default function App() {
       {/* Subtle Live Bilingual Caption Overlay (never blocks face center) */}
       {latestTutorMsg && activeTab === 'dialogue' && (
         <div
-          className={`pointer-events-none fixed left-0 right-0 z-10 flex justify-center px-4 transition-transform duration-200 md:right-[432px] ${
+          className={`pointer-events-none fixed left-0 right-0 z-10 flex justify-center px-4 transition-transform duration-200 md:right-[572px] ${
             captionAtTop ? 'top-20' : 'bottom-6'
           }`}
         >
@@ -1171,6 +1238,13 @@ export default function App() {
         onChangeBackdrop={setBackdropId}
         avatarMode={avatarMode}
         onChangeAvatarMode={setAvatarMode}
+        onChangeLandmarks={handleChangeLandmarks}
+        onRedetectLandmarks={() => void handleRedetectLandmarks()}
+        onSaveLandmarks={() => void handleSaveLandmarks()}
+        isSavingLandmarks={isSavingLandmarks}
+        landmarksDirty={landmarksDirty}
+        showLandmarkGuides={showLandmarkGuides}
+        onToggleLandmarkGuides={() => setShowLandmarkGuides((prev) => !prev)}
       />
     </div>
   );

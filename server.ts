@@ -704,6 +704,36 @@ app.delete('/api/tutors/:id', (req, res) => {
   }
 });
 
+// 更新某个自定义人像的面部定位点（嘴型/眼睛微调结果），只改 index.json 中的 landmarks 字段
+app.patch('/api/tutors/:id/landmarks', (req, res) => {
+  try {
+    const id = req.params.id;
+    if (!SAFE_ID.test(id)) {
+      res.status(400).json({ error: '形象 ID 不合法。' });
+      return;
+    }
+    const landmarks = (req.body as { landmarks?: unknown } | undefined)?.landmarks;
+    if (!landmarks || typeof landmarks !== 'object' || Array.isArray(landmarks)) {
+      res.status(400).json({ error: '定位点数据无效。' });
+      return;
+    }
+    const list = readTutorsIndex();
+    const idx = list.findIndex((t) => t.id === id);
+    if (idx < 0) {
+      res.status(404).json({ error: '未找到该形象，微调仅对已保存的自定义人像有效。' });
+      return;
+    }
+    list[idx].landmarks = landmarks;
+    writeTutorsIndex(list);
+    console.log(`[api/tutors/:id/landmarks] updated landmarks for "${id}"`);
+    res.json({ ok: true, tutor: list[idx] });
+  } catch (err) {
+    const { status, message } = formatApiError(err);
+    console.error('[api/tutors/:id/landmarks]', message);
+    res.status(status).json({ error: message });
+  }
+});
+
 /* ---------------- /live 实时语音通道（DeepSeek 文本 + Edge TTS）----------------
  * 浏览器端用 Web Speech API 做 STT，把识别出的文本通过 {type:'text'} 发来；
  * 服务端调用 DeepSeek 生成回复，再由 Edge TTS 合成 24kHz PCM 音频下行，
