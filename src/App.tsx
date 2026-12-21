@@ -14,9 +14,11 @@ import type {
   RenderMode,
   ScenarioPreset,
   SceneBackdropId,
+  TeethConfig,
   TutorChatResponse,
   TutorProfile,
 } from './types';
+import { DEFAULT_TEETH_CONFIG } from './types';
 import { createNeutralWeights } from './gnm/openxrBlendshapes';
 import {
   SCENARIO_DEFAULT_BACKDROP,
@@ -98,6 +100,13 @@ export default function App() {
   const [showLandmarkGuides, setShowLandmarkGuides] = useState(false);
   const [landmarksDirty, setLandmarksDirty] = useState(false);
   const [isSavingLandmarks, setIsSavingLandmarks] = useState(false);
+  // 牙齿配置：每个数字人独立一套，实时预览 + 保存
+  const [teethConfig, setTeethConfig] = useState<TeethConfig>(DEFAULT_TEETH_CONFIG);
+  const [teethDirty, setTeethDirty] = useState(false);
+  const [isSavingTeeth, setIsSavingTeeth] = useState(false);
+  const teethConfigsRef = useRef<Record<string, TeethConfig>>({});
+  const tutorIdRef = useRef<string>(TUTOR_PROFILES[0].id);
+  tutorIdRef.current = tutor.id;
 
   const audioEngineRef = useRef<VoiceAudioEngine | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -618,6 +627,9 @@ export default function App() {
     setEmotion('warm_smile');
     setLandmarksDirty(false);
     setShowLandmarkGuides(false);
+    // 切换数字人时应用其专属牙齿配置（若有）
+    setTeethConfig(teethConfigsRef.current[next.id] ?? next.teethConfig ?? DEFAULT_TEETH_CONFIG);
+    setTeethDirty(false);
     setHeadNodTrigger((n) => n + 1);
     setMessages([
       {
@@ -656,6 +668,29 @@ export default function App() {
       })
       .catch(() => {
         // 忽略：离线时仍可正常使用内置形象
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 加载服务端保存的每个数字人牙齿配置，并应用到当前形象
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/teeth-configs')
+      .then((r) => (r.ok ? r.json() : Promise.resolve({ configs: {} })))
+      .then((data: { configs?: Record<string, TeethConfig> }) => {
+        if (cancelled) return;
+        const map = data.configs && typeof data.configs === 'object' ? data.configs : {};
+        teethConfigsRef.current = map;
+        const forCurrent = map[tutorIdRef.current];
+        if (forCurrent) {
+          setTeethConfig(forCurrent);
+          setTeethDirty(false);
+        }
+      })
+      .catch(() => {
+        // 离线时忽略，使用默认配置
       });
     return () => {
       cancelled = true;
@@ -778,6 +813,37 @@ export default function App() {
       setErrorBanner(err instanceof Error ? err.message : '保存定位点失败。');
     } finally {
       setIsSavingLandmarks(false);
+    }
+  };
+
+  // 实时修改牙齿配置（shader 下一帧即生效）
+  const handleChangeTeeth = (next: TeethConfig) => {
+    setTeethConfig(next);
+    setTeethDirty(true);
+  };
+
+  const handleResetTeeth = () => {
+    setTeethConfig(DEFAULT_TEETH_CONFIG);
+    setTeethDirty(true);
+  };
+
+  // 保存当前数字人的牙齿配置到服务端（内置导师与自定义人像通用）
+  const handleSaveTeeth = async () => {
+    setIsSavingTeeth(true);
+    try {
+      const resp = await fetch(`/api/teeth-configs/${encodeURIComponent(tutor.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: teethConfig }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || '保存失败');
+      teethConfigsRef.current = { ...teethConfigsRef.current, [tutor.id]: teethConfig };
+      setTeethDirty(false);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : '保存牙齿配置失败。');
+    } finally {
+      setIsSavingTeeth(false);
     }
   };
 
@@ -1063,6 +1129,7 @@ export default function App() {
             audioEngineRef={audioEngineRef}
             fallbackSpeaking={fallbackSpeaking}
             showLandmarkGuides={showLandmarkGuides}
+            teethConfig={teethConfig}
             onLiveWeightsSample={setLiveSampleWeights}
           />
         ) : (
@@ -1245,6 +1312,12 @@ export default function App() {
         landmarksDirty={landmarksDirty}
         showLandmarkGuides={showLandmarkGuides}
         onToggleLandmarkGuides={() => setShowLandmarkGuides((prev) => !prev)}
+        teethConfig={teethConfig}
+        onChangeTeeth={handleChangeTeeth}
+        onResetTeeth={handleResetTeeth}
+        onSaveTeeth={() => void handleSaveTeeth()}
+        isSavingTeeth={isSavingTeeth}
+        teethDirty={teethDirty}
       />
     </div>
   );

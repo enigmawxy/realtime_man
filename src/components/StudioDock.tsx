@@ -14,6 +14,7 @@ import {
   RotateCcw,
   Send,
   Shuffle,
+  Smile,
   Upload,
   Volume2,
   X,
@@ -33,8 +34,10 @@ import type {
   RenderMode,
   ScenarioPreset,
   SceneBackdropId,
+  TeethConfig,
   TutorProfile,
 } from '../types';
+import { DEFAULT_TEETH_CONFIG } from '../types';
 import {
   EMOTION_LABELS_ZH,
   OPENXR_CHANNEL_LABELS,
@@ -100,6 +103,12 @@ interface StudioDockProps {
   landmarksDirty: boolean;
   showLandmarkGuides: boolean;
   onToggleLandmarkGuides: () => void;
+  teethConfig: TeethConfig;
+  onChangeTeeth: (next: TeethConfig) => void;
+  onResetTeeth: () => void;
+  onSaveTeeth: () => void;
+  isSavingTeeth: boolean;
+  teethDirty: boolean;
 }
 
 const IDENTITY_SLIDERS: Array<{ key: keyof GnmIdentityParams; label: string; min: number; max: number }> = [
@@ -168,6 +177,41 @@ const LandmarkSlider: React.FC<LandmarkSliderProps> = ({
   </label>
 );
 
+const TEETH_PRESETS: { label: string; config: TeethConfig }[] = [
+  { label: '自然白', config: { brightness: 1.0, warmth: 0.25, height: 1.0, gap: 0.25, verticalGap: 0.5, count: 12 } },
+  { label: '暖白', config: { brightness: 0.95, warmth: 0.5, height: 1.0, gap: 0.25, verticalGap: 0.5, count: 12 } },
+  { label: '柔和肤感', config: DEFAULT_TEETH_CONFIG },
+  { label: '整齐紧密', config: { brightness: 0.9, warmth: 0.35, height: 0.9, gap: 0.08, verticalGap: 0.35, count: 14 } },
+];
+
+const TeethSlider: React.FC<LandmarkSliderProps & { display?: (v: number) => string }> = ({
+  label,
+  value,
+  min,
+  max,
+  step,
+  onChange,
+  display,
+}) => (
+  <label className="flex flex-col gap-1">
+    <div className="flex items-center justify-between text-[11px]">
+      <span className="text-[#cbd5e1]">{label}</span>
+      <span className="font-mono tabular-nums text-[#93c5fd]">
+        {display ? display(value) : value.toFixed(2)}
+      </span>
+    </div>
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      onChange={(e) => onChange(Number(e.target.value))}
+      className="studio-range"
+    />
+  </label>
+);
+
 export const StudioDock: React.FC<StudioDockProps> = ({
   activeTab,
   dockExpanded,
@@ -222,10 +266,17 @@ export const StudioDock: React.FC<StudioDockProps> = ({
   landmarksDirty,
   showLandmarkGuides,
   onToggleLandmarkGuides,
+  teethConfig,
+  onChangeTeeth,
+  onResetTeeth,
+  onSaveTeeth,
+  isSavingTeeth,
+  teethDirty,
 }) => {
   const [gnmSubTab, setGnmSubTab] = useState<'expression' | 'identity' | 'phonetics'>('phonetics');
   const [showHistory, setShowHistory] = useState(false);
   const [showLandmarkTuner, setShowLandmarkTuner] = useState(false);
+  const [showTeethTuner, setShowTeethTuner] = useState(false);
   const [copiedJson, setCopiedJson] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -436,6 +487,81 @@ export const StudioDock: React.FC<StudioDockProps> = ({
         </div>
       )}
 
+      {/* Teeth appearance tuner popover — per-tutor, live preview, saved to server */}
+      {showTeethTuner && dockExpanded && activeTab === 'dialogue' && (
+        <div
+          className="pointer-events-auto mb-2 w-full rounded-xl border border-[#34d399]/25 p-4 shadow-2xl"
+          style={{ backgroundColor: 'rgba(13, 17, 24, 0.96)' }}
+        >
+          <div className="mb-3 flex items-center justify-between border-b border-white/10 pb-2">
+            <div className="flex items-center gap-2">
+              <Smile className="h-4 w-4 text-[#34d399]" />
+              <span className="text-sm font-medium text-[#edf0f5]">牙齿外观调整</span>
+              {teethDirty && (
+                <span className="rounded bg-[#fbbf24]/15 px-1.5 py-0.5 text-[10px] text-[#fbbf24]">未保存</span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowTeethTuner(false)}
+              className="rounded-md p-1 text-[#94a3b8] transition-colors hover:bg-white/10 hover:text-white"
+              aria-label="关闭牙齿调整"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <p className="mb-3 text-[11px] leading-relaxed text-[#94a3b8]">
+            拖动滑块即时预览（需张嘴时观察）。此配置属于当前数字人「{tutor.name}」，保存后刷新仍生效，不同数字人互不影响。
+          </p>
+
+          <div className="mb-3 grid grid-cols-2 gap-x-5 gap-y-2.5">
+            <TeethSlider label="亮度" value={teethConfig.brightness} min={0.5} max={1.3} step={0.01} onChange={(v) => onChangeTeeth({ ...teethConfig, brightness: v })} display={(v) => `${Math.round(v * 100)}%`} />
+            <TeethSlider label="暖度（近肤色）" value={teethConfig.warmth} min={0} max={1} step={0.01} onChange={(v) => onChangeTeeth({ ...teethConfig, warmth: v })} display={(v) => `${Math.round(v * 100)}%`} />
+            <TeethSlider label="牙冠高度" value={teethConfig.height} min={0.5} max={1.5} step={0.01} onChange={(v) => onChangeTeeth({ ...teethConfig, height: v })} display={(v) => `${Math.round(v * 100)}%`} />
+            <TeethSlider label="牙缝宽度" value={teethConfig.gap} min={0} max={1} step={0.01} onChange={(v) => onChangeTeeth({ ...teethConfig, gap: v })} display={(v) => `${Math.round(v * 100)}%`} />
+            <TeethSlider label="上下空隙" value={teethConfig.verticalGap} min={0} max={1} step={0.01} onChange={(v) => onChangeTeeth({ ...teethConfig, verticalGap: v })} display={(v) => `${Math.round(v * 100)}%`} />
+            <TeethSlider label="牙齿数量" value={teethConfig.count} min={8} max={16} step={1} onChange={(v) => onChangeTeeth({ ...teethConfig, count: v })} display={(v) => `${v} 颗`} />
+          </div>
+
+          <div className="mb-3 border-t border-white/10 pt-3">
+            <div className="mb-2 text-[11px] text-[#94a3b8]">快速预设</div>
+            <div className="flex flex-wrap gap-1.5">
+              {TEETH_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => onChangeTeeth({ ...preset.config })}
+                  className="rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#cbd5e1] transition-colors hover:border-[#34d399]/50 hover:text-white"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-3">
+            <button
+              type="button"
+              onClick={onResetTeeth}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-[#cbd5e1] transition-colors hover:bg-white/[0.1]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              恢复默认
+            </button>
+            <button
+              type="button"
+              onClick={onSaveTeeth}
+              disabled={isSavingTeeth}
+              className="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-[#34d399]/50 bg-[#059669] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#047857] disabled:opacity-50"
+            >
+              {isSavingTeeth ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+              保存此数字人牙齿
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Collapse / Expand toggle tab perched directly above dock */}
       <button
         type="button"
@@ -628,6 +754,21 @@ export const StudioDock: React.FC<StudioDockProps> = ({
                       <Crosshair className="h-3.5 w-3.5" />
                       <span>嘴型微调</span>
                       {landmarksDirty && <span className="ml-0.5 text-[#fbbf24]">●</span>}
+                    </button>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowTeethTuner((prev) => !prev)}
+                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        showTeethTuner
+                          ? 'border-[#34d399]/70 bg-[#34d399]/20 text-[#34d399]'
+                          : 'border-[#38bdf8]/50 bg-[#38bdf8]/10 text-[#7dd3fc] hover:bg-[#38bdf8]/20 hover:text-white'
+                      }`}
+                      title="调整牙齿颜色、高度、牙缝，按数字人保存"
+                    >
+                      <Smile className="h-3.5 w-3.5" />
+                      <span>牙齿调整</span>
+                      {teethDirty && <span className="ml-0.5 text-[#fbbf24]">●</span>}
                     </button>
                     <span aria-hidden="true">·</span>
                     <button

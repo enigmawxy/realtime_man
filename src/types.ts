@@ -28,6 +28,28 @@ export interface PortraitLandmarks {
   chinBottomY: number;
 }
 
+/**
+ * 每个数字人独立的牙齿外观配置。浏览器端据此用 Canvas 实时生成牙齿 atlas，
+ * 由 WebGL shader 采样。服务端按 tutor id 存 data/teeth-configs.json。
+ */
+export interface TeethConfig {
+  brightness: number;   // 亮度倍率 0.5 - 1.3
+  warmth: number;       // 暖度 0 - 1，拉大 R 与 B 差距，越接近肤色
+  height: number;       // 牙冠高度 0.5 - 1.5（相对默认）
+  gap: number;          // 牙缝 0 - 1（越大牙缝越宽）
+  verticalGap: number;  // 上下牙空隙 0 - 1
+  count: number;        // 每排牙齿数量 8 - 16
+}
+
+export const DEFAULT_TEETH_CONFIG: TeethConfig = {
+  brightness: 0.83,
+  warmth: 0.55,
+  height: 1.0,
+  gap: 0.25,
+  verticalGap: 0.5,
+  count: 12,
+};
+
 export type SceneBackdropId = 'studio' | 'study' | 'cafe' | 'office';
 
 export interface SceneBackdropPreset {
@@ -168,6 +190,7 @@ export interface TutorProfile {
   previewImageUrl?: string;
   portraitUrl?: string;
   landmarks?: PortraitLandmarks;
+  teethConfig?: TeethConfig;
   isCustomPhoto?: boolean;
 }
 

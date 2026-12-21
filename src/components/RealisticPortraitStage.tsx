@@ -3,8 +3,11 @@ import type {
   EmotionState,
   OpenXRWeights,
   PortraitLandmarks,
+  TeethConfig,
   TutorProfile,
 } from '../types';
+import { DEFAULT_TEETH_CONFIG } from '../types';
+import { generateTeethCanvas } from '../face/teethTexture';
 import {
   EMOTION_PRESETS,
   OPENXR_CHANNEL_KEYS,
@@ -19,6 +22,7 @@ interface RealisticPortraitStageProps {
   audioEngineRef: React.MutableRefObject<VoiceAudioEngine | null>;
   fallbackSpeaking?: boolean;
   showLandmarkGuides?: boolean;
+  teethConfig?: TeethConfig;
   onLiveWeightsSample?: (weights: OpenXRWeights) => void;
 }
 
@@ -138,6 +142,8 @@ precision highp float;
 
 varying vec2 v_uv;
 uniform sampler2D u_img;
+uniform sampler2D u_teeth;
+uniform float u_teethReady;
 uniform vec2 u_canvasSize;
 uniform vec2 u_imgSize;
 
@@ -282,15 +288,37 @@ void main() {
     vec3 tongueCol = vec3(0.62, 0.27, 0.26) * (0.72 + 0.28 * revStep(0.95, 0.55, gapT));
     innerCol = mix(innerCol, tongueCol, tongueShow * 0.75);
 
-    // Subtle ivory upper teeth arch right beneath upper lip (brighter on wide/bright vowels)
-    float teethZone = smoothstep(0.02, 0.14, gapT) * revStep(0.52, 0.32, gapT);
-    float teethSide = revStep(0.82, 0.42, adx);
-    float teethShow = teethZone * teethSide * clamp(u_jaw * 1.35 + u_high * 0.35 - 0.08, 0.0, 0.92);
-    float toothArcShade = 0.84 + 0.16 * (1.0 - min(1.0, abs(srcDx)));
-    float lipShadow = smoothstep(0.0, 0.24, gapT);
-    vec3 teethBase = mix(vec3(0.76, 0.68, 0.62), vec3(0.92, 0.89, 0.84), lipShadow) * toothArcShade;
-    teethBase *= clamp(0.82 + dot(upperRef, vec3(0.299, 0.587, 0.114)) * 0.32, 0.78, 1.12);
-    innerCol = mix(innerCol, teethBase, teethShow * 0.78);
+    // Photographic teeth sampled from the atlas: upper arch (top half) + lower arch (bottom half).
+    // Atlas alpha already carries crown shape, interproximal gaps and soft feathering.
+    float teethSide = revStep(0.90, 0.52, adx);
+    float teethEnergy = clamp(u_jaw * 1.55 + u_high * 0.35 - 0.06, 0.0, 1.0);
+    float photoLum = dot(upperRef, vec3(0.299, 0.587, 0.114));
+    float tint = clamp(0.82 + photoLum * 0.30, 0.84, 1.12);
+    vec3 teethCol;
+    float teethMask;
+
+    if (u_teethReady > 0.5) {
+      // The atlas encodes the full arch in one image: upper row at V~0.15-0.35,
+      // an open gap at V~0.35-0.65, lower row at V~0.65-0.85. Sampling with
+      // gapT directly preserves the real space between the two rows.
+      float tu = clamp(srcDx * 0.5 + 0.5, 0.002, 0.998);
+      float tv = clamp(gapT, 0.002, 0.998);
+      vec4 teethTex = texture2D(u_teeth, vec2(tu, tv));
+      teethCol = teethTex.rgb * tint;
+      teethMask = teethTex.a * teethSide * teethEnergy;
+    } else {
+      // Fallback: procedural ivory arches (upper + lower with a real gap) when atlas is unavailable.
+      float upperZone = smoothstep(0.08, 0.16, gapT) * revStep(0.42, 0.34, gapT);
+      float lowerZone = smoothstep(0.62, 0.70, gapT) * revStep(0.94, 0.86, gapT);
+      float teethZone = max(upperZone, lowerZone);
+      float teethShow = teethZone * teethSide * clamp(u_jaw * 1.35 + u_high * 0.35 - 0.08, 0.0, 0.92);
+      float toothArcShade = 0.84 + 0.16 * (1.0 - min(1.0, abs(srcDx)));
+      float lipShadow = smoothstep(0.0, 0.24, gapT);
+      teethCol = mix(vec3(0.76, 0.68, 0.62), vec3(0.92, 0.89, 0.84), lipShadow) * toothArcShade;
+      teethCol *= clamp(0.82 + photoLum * 0.32, 0.78, 1.12);
+      teethMask = teethShow * 0.78;
+    }
+    innerCol = mix(innerCol, teethCol, clamp(teethMask, 0.0, 0.96));
 
     // Natural shadow right under upper lip and right inside lower lip crest
     float innerRimShadow = smoothstep(0.0, 0.18, gapT) * revStep(1.0, 0.84, gapT);
@@ -369,8 +397,12 @@ interface GlState {
   gl: WebGLRenderingContext;
   program: WebGLProgram;
   texture: WebGLTexture;
+  teethTexture: WebGLTexture;
+  teethReady: boolean;
   uniforms: {
     img: WebGLUniformLocation | null;
+    teeth: WebGLUniformLocation | null;
+    teethReady: WebGLUniformLocation | null;
     canvasSize: WebGLUniformLocation | null;
     imgSize: WebGLUniformLocation | null;
     mouth: WebGLUniformLocation | null;
@@ -435,12 +467,36 @@ function initWebGL(canvas: HTMLCanvasElement): GlState | null {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
+  // Teeth atlas texture (loaded asynchronously below). Start with a 1x1 placeholder.
+  const teethTexture = gl.createTexture();
+  if (!teethTexture) return null;
+  gl.bindTexture(gl.TEXTURE_2D, teethTexture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texImage2D(
+    gl.TEXTURE_2D,
+    0,
+    gl.RGBA,
+    1,
+    1,
+    0,
+    gl.RGBA,
+    gl.UNSIGNED_BYTE,
+    new Uint8Array([0, 0, 0, 0])
+  );
+
   return {
     gl,
     program,
     texture,
+    teethTexture,
+    teethReady: false,
     uniforms: {
       img: gl.getUniformLocation(program, 'u_img'),
+      teeth: gl.getUniformLocation(program, 'u_teeth'),
+      teethReady: gl.getUniformLocation(program, 'u_teethReady'),
       canvasSize: gl.getUniformLocation(program, 'u_canvasSize'),
       imgSize: gl.getUniformLocation(program, 'u_imgSize'),
       mouth: gl.getUniformLocation(program, 'u_mouth'),
@@ -470,6 +526,7 @@ export const RealisticPortraitStage: React.FC<RealisticPortraitStageProps> = ({
   audioEngineRef,
   fallbackSpeaking = false,
   showLandmarkGuides = false,
+  teethConfig,
   onLiveWeightsSample,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -504,6 +561,7 @@ export const RealisticPortraitStage: React.FC<RealisticPortraitStageProps> = ({
     if (!state) return;
     const { gl, texture } = state;
     try {
+      gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
       state.imgW = img.naturalWidth;
@@ -541,6 +599,42 @@ export const RealisticPortraitStage: React.FC<RealisticPortraitStageProps> = ({
     uploadPortraitTexture(img, activeUrl);
   };
 
+  // Generate the teeth atlas in-browser from this tutor's config and upload into TEXTURE1.
+  // Regenerates live whenever any slider changes, so tuning is truly WYSIWYG.
+  const uploadTeeth = (cfg: TeethConfig) => {
+    const state = glStateRef.current;
+    if (!state) return;
+    try {
+      const canvas = generateTeethCanvas(cfg);
+      const { gl, teethTexture } = state;
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, teethTexture);
+      // Same top-down convention as the portrait texture (FLIP_Y = 0).
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+      state.teethReady = true;
+    } catch {
+      state.teethReady = false;
+    } finally {
+      glStateRef.current?.gl.activeTexture(glStateRef.current.gl.TEXTURE0);
+    }
+  };
+  const teethConfigRef = useRef<TeethConfig | undefined>(teethConfig);
+  teethConfigRef.current = teethConfig;
+
+  useEffect(() => {
+    if (!glStateRef.current) return;
+    uploadTeeth(teethConfigRef.current ?? DEFAULT_TEETH_CONFIG);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    teethConfig?.brightness,
+    teethConfig?.warmth,
+    teethConfig?.height,
+    teethConfig?.gap,
+    teethConfig?.verticalGap,
+    teethConfig?.count,
+  ]);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (canvas && !glStateRef.current) {
@@ -548,6 +642,10 @@ export const RealisticPortraitStage: React.FC<RealisticPortraitStageProps> = ({
       const img = imgRef.current;
       if (glStateRef.current && img && img.complete && img.naturalWidth > 0 && activeUrlRef.current) {
         uploadPortraitTexture(img, activeUrlRef.current);
+      }
+      // First generation after WebGL is ready (the config effect may have run before init).
+      if (glStateRef.current) {
+        uploadTeeth(teethConfigRef.current ?? DEFAULT_TEETH_CONFIG);
       }
     }
 
@@ -685,6 +783,10 @@ export const RealisticPortraitStage: React.FC<RealisticPortraitStageProps> = ({
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, texture);
         gl.uniform1i(uniforms.img, 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, state.teethTexture);
+        gl.uniform1i(uniforms.teeth, 1);
+        gl.uniform1f(uniforms.teethReady, state.teethReady ? 1 : 0);
 
         gl.uniform2f(uniforms.canvasSize, cw, ch);
         gl.uniform2f(uniforms.imgSize, state.imgW, state.imgH);

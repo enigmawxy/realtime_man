@@ -734,6 +734,81 @@ app.patch('/api/tutors/:id/landmarks', (req, res) => {
   }
 });
 
+/* ---------------- 牙齿配置持久化（按 tutor id，内置导师与自定义人像通用）----
+ * 文件：data/teeth-configs.json  { [tutorId]: TeethConfig }
+ * 内置导师不落盘在 tutors/index.json，因此牙齿配置单独存一份。
+ * --------------------------------------------------------------------------- */
+const TEETH_CONFIG_FILE = path.join(TUTORS_DIR, 'teeth-configs.json');
+
+type TeethConfigStore = Record<string, Record<string, unknown>>;
+
+function readTeethConfigs(): TeethConfigStore {
+  try {
+    ensureTutorsDir();
+    if (!fs.existsSync(TEETH_CONFIG_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(TEETH_CONFIG_FILE, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as TeethConfigStore)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeTeethConfigs(store: TeethConfigStore) {
+  ensureTutorsDir();
+  fs.writeFileSync(TEETH_CONFIG_FILE, JSON.stringify(store, null, 2), 'utf8');
+}
+
+// 一次性取回所有牙齿配置，前端按 tutor id 查表应用
+app.get('/api/teeth-configs', (_req, res) => {
+  res.json({ configs: readTeethConfigs() });
+});
+
+// 保存某个数字人的牙齿配置（内置/自定义通用）
+app.patch('/api/teeth-configs/:id', (req, res) => {
+  try {
+    const id = req.params.id;
+    if (!SAFE_ID.test(id)) {
+      res.status(400).json({ error: '形象 ID 不合法。' });
+      return;
+    }
+    const config = (req.body as { config?: unknown } | undefined)?.config;
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      res.status(400).json({ error: '牙齿配置数据无效。' });
+      return;
+    }
+    const store = readTeethConfigs();
+    store[id] = config as Record<string, unknown>;
+    writeTeethConfigs(store);
+    console.log(`[api/teeth-configs/:id] saved config for "${id}"`);
+    res.json({ ok: true, config: store[id] });
+  } catch (err) {
+    const { status, message } = formatApiError(err);
+    console.error('[api/teeth-configs/:id]', message);
+    res.status(status).json({ error: message });
+  }
+});
+
+// 删除某个数字人的牙齿配置，恢复默认
+app.delete('/api/teeth-configs/:id', (req, res) => {
+  try {
+    const id = req.params.id;
+    if (!SAFE_ID.test(id)) {
+      res.status(400).json({ error: '形象 ID 不合法。' });
+      return;
+    }
+    const store = readTeethConfigs();
+    delete store[id];
+    writeTeethConfigs(store);
+    res.json({ ok: true });
+  } catch (err) {
+    const { status, message } = formatApiError(err);
+    console.error('[api/teeth-configs/:id]', message);
+    res.status(status).json({ error: message });
+  }
+});
+
 /* ---------------- /live 实时语音通道（DeepSeek 文本 + Edge TTS）----------------
  * 浏览器端用 Web Speech API 做 STT，把识别出的文本通过 {type:'text'} 发来；
  * 服务端调用 DeepSeek 生成回复，再由 Edge TTS 合成 24kHz PCM 音频下行，
